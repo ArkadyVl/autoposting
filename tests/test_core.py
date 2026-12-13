@@ -135,3 +135,32 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.status, "error")
             self.assertNotIn("secret", result.reason)
             self.assertEqual((await generate(REQ, c, model)).status, "error")
+
+    async def test_validation_stage(self):
+        result = await self.run_case(
+            draft={**DRAFT, "evidence": [{"source": "1", "quote": QUOTE}]}
+        )
+        self.assertIn("Автор — evidence.0.source", result.reason)
+        result = await self.run_case(review={"approved": "secret", "reason": "ok"})
+        self.assertIn("Редактор — approved", result.reason)
+        self.assertNotIn("secret", result.reason)
+
+    def test_api_formats(self):
+        from autopost.llm import parse_response
+
+        def wrap(content, finish="stop"):
+            return {
+                "choices": [{"finish_reason": finish, "message": {"content": content}}]
+            }
+
+        self.assertEqual(
+            parse_response(wrap('```json\n{"skip":true}\n```')), {"skip": True}
+        )
+        for payload, reason in [
+            (wrap(None), "content"),
+            (wrap("{", "length"), "length"),
+            (wrap("oops"), "JSON"),
+            ({}, "choices"),
+        ]:
+            with self.assertRaisesRegex(RuntimeError, reason):
+                parse_response(payload)

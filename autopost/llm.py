@@ -56,6 +56,38 @@ class Gateway:
                     continue
             if r.status_code != 200:
                 raise RuntimeError(f"API модели вернул HTTP {r.status_code}")
-            result = r.json()
-            self.tokens += result.get("usage", {}).get("total_tokens", 0)
-            return json.loads(result["choices"][0]["message"]["content"])
+            try:
+                result = r.json()
+            except ValueError as exc:
+                raise RuntimeError("API вернул не JSON") from exc
+            if not isinstance(result, dict) or result.get("error"):
+                raise RuntimeError("Ошибка в ответе API")
+            usage = result.get("usage")
+            if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int):
+                self.tokens += usage["total_tokens"]
+            return parse_response(result)
+
+
+def parse_response(result):
+    choices = result.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise RuntimeError("Нет choices[0] в ответе API")
+    choice = choices[0]
+    if choice.get("finish_reason") == "length":
+        raise RuntimeError("Ответ оборван по лимиту токенов (length)")
+    message = choice.get("message")
+    if not isinstance(message, dict) or message.get("refusal"):
+        raise RuntimeError("Нет сообщения или модель отказалась отвечать")
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("Пустой или нетекстовый message.content")
+    content = content.strip()
+    lines = content.splitlines()
+    if lines[0].lower() in ("```json", "```") and lines[-1] == "```":
+        content = "\n".join(lines[1:-1])
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"Ошибка JSON модели, строка {exc.lineno}, столбец {exc.colno}"
+        ) from exc

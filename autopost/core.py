@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from difflib import SequenceMatcher
 
 import httpx
+from pydantic import ValidationError
 
 from .contracts import Draft, Request, Result, Review
 from .feeds import search
@@ -14,6 +15,7 @@ TYPES = json.loads((PROMPTS / "types.json").read_text(encoding="utf8"))
 
 
 async def generate(req: Request, client, model, *, finder=search, now=None) -> Result:
+    stage = "RSS"
     now = now or datetime.now(UTC)
     try:
         async with asyncio.timeout(120):
@@ -29,6 +31,7 @@ async def generate(req: Request, client, model, *, finder=search, now=None) -> R
                 "genre": TYPES[req.post_type],
                 "sources": sources,
             }
+            stage = "Автор"
             raw = await model("write", context)
             if raw == {"skip": True}:
                 return Result(status="no_content", reason="Автор пропустил тему")
@@ -57,6 +60,7 @@ async def generate(req: Request, client, model, *, finder=search, now=None) -> R
                 return Result(
                     status="needs_review", reason="Для дайджеста мало источников"
                 )
+            stage = "Редактор"
             verdict = Review.model_validate(
                 await model(
                     "check", {**context, "sources": cited, "draft": draft.model_dump()}
@@ -69,9 +73,20 @@ async def generate(req: Request, client, model, *, finder=search, now=None) -> R
                 sources=items,
                 evidence=draft.evidence,
             )
+    except ValidationError as err:
+        error = err.errors(include_input=False)[0]
+        known = {"text", "evidence", "source", "quote", "approved", "reason"}
+        path = (
+            ".".join(
+                str(k) if isinstance(k, int) or k in known else "?"
+                for k in error["loc"]
+            )
+            or "ответ"
+        )
+        return Result(status="error", reason=f"{stage} — {path} ({error['type']})")
     except RuntimeError as err:
-        return Result(status="error", reason=str(err))
+        return Result(status="error", reason=f"{stage} — {err}")
     except (TimeoutError, httpx.HTTPError):
         return Result(status="error", reason="Сетевая ошибка или таймаут")
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):
-        return Result(status="error", reason="Некорректный формат ответа модели")
+        return Result(status="error", reason=f"{stage} — неверная структура данных")
