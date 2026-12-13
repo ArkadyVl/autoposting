@@ -9,6 +9,8 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    inspect,
+    or_,
     select,
     update,
 )
@@ -17,7 +19,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from .contracts import Request
-from .core import TYPES
+from .memory import RATINGS, preferences, summarize
+from .schedule import GENRES, choose_genre, next_slot, parse_windows, window_at, zone
 
 
 def now():
@@ -52,6 +55,13 @@ class Channel(Base):
     interval: Mapped[int] = mapped_column(default=0)
     due: Mapped[int | None] = mapped_column(BigInteger, index=True)
     revision: Mapped[int] = mapped_column(default=1)
+    voice: Mapped[str] = mapped_column(server_default="")
+    notes: Mapped[str] = mapped_column(server_default="")
+    profanity: Mapped[str] = mapped_column(server_default="по стилю")
+    fallback: Mapped[str] = mapped_column(server_default="пропустить")
+    zone: Mapped[str] = mapped_column(server_default="UTC")
+    days: Mapped[str] = mapped_column(server_default="ежедневно")
+    windows: Mapped[str] = mapped_column(server_default="")
 
 
 class Job(Base):
@@ -76,6 +86,44 @@ class Job(Base):
     photo: Mapped[str] = mapped_column(default="")
     message_id: Mapped[int | None] = mapped_column(BigInteger)
 
+    genre: Mapped[str] = mapped_column(server_default="")
+    until: Mapped[int | None] = mapped_column(BigInteger)
+    summary: Mapped[str] = mapped_column(server_default="")
+    rating: Mapped[str] = mapped_column(server_default="")
+    comment: Mapped[str] = mapped_column(server_default="")
+    original: Mapped[str] = mapped_column(server_default="")
+
+
+class Panel(Base):
+    __tablename__ = "panels"
+    owner: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    bot: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    message: Mapped[int | None] = mapped_column(BigInteger)
+    photo: Mapped[int | None] = mapped_column(BigInteger)
+    busy_until: Mapped[int] = mapped_column(BigInteger, default=0)
+    pending: Mapped[int | None]
+
+
+def upgrade(conn):
+    """Add fields from the first Telegram release without rebuilding user tables."""
+    from sqlalchemy.schema import CreateColumn
+
+    schema = inspect(conn)
+    for table, names in (
+        (
+            Channel.__table__,
+            ("voice", "notes", "profanity", "fallback", "zone", "days", "windows"),
+        ),
+        (Job.__table__, ("genre", "until", "summary", "rating", "comment", "original")),
+    ):
+        existing = {col["name"] for col in schema.get_columns(table.name)}
+        for name in names:
+            if name not in existing:
+                definition = CreateColumn(table.c[name]).compile(dialect=conn.dialect)
+                conn.exec_driver_sql(
+                    f"ALTER TABLE {table.name} ADD COLUMN {definition}"
+                )
+
 
 class Notice(Exception):
     """Short text suitable for the user."""
@@ -83,6 +131,10 @@ class Notice(Exception):
 
 TEXT_FIELDS = {
     "topic": 200,
+    "voice": 500,
+    "notes": 1000,
+    "zone": 64,
+    "windows": 600,
     "audience": 250,
     "style": 600,
     "sample": 1200,
@@ -90,7 +142,10 @@ TEXT_FIELDS = {
 }
 OPTIONS = {
     "interval": (0, 1, 2, 3, 4, 6, 8, 12, 24, 48),
-    "post_type": tuple(TYPES),
+    "post_type": GENRES,
+    "profanity": ("по стилю", "без мата", "иногда", "крепко"),
+    "fallback": ("пропустить", "мнение", "контраргумент"),
+    "days": ("ежедневно", "будни", "выходные"),
     "hours": (12, 24, 36, 48, 72, 168),
     "max_chars": (500, 900, 1200, 1800, 3000),
     "image": ("none", "article", "photo", "ai"),
@@ -114,6 +169,7 @@ class Store:
             elif self.engine.dialect.name == "sqlite":
                 await conn.exec_driver_sql("BEGIN IMMEDIATE")
             await conn.run_sync(Base.metadata.create_all)
+            await conn.run_sync(upgrade)
 
     async def connect(self, owner, chat, title):
         try:
@@ -152,7 +208,8 @@ class Store:
         if field in TEXT_FIELDS:
             value = value.strip()
             if len(value) > TEXT_FIELDS[field] or (
-                field != "sample" and len(value) < (2 if field == "topic" else 1)
+                field not in ("sample", "voice", "notes")
+                and len(value) < (2 if field == "topic" else 1)
             ):
                 raise Notice("Проверь длину поля.")
         elif field == "photo" and value:
@@ -164,6 +221,23 @@ class Store:
             if value and not c.topic:
                 raise Notice("Сначала задай тему.")
             changes["due"] = now() + value * 3600 if value else None
+        if field in ("zone", "days", "windows"):
+            try:
+                zone(changes.get("zone", c.zone))
+                if field == "windows":
+                    if not c.topic:
+                        raise Notice("Сначала задай тему.")
+                    parse_windows(value)
+                    changes["interval"] = -1
+                if changes.get("interval", c.interval) == -1:
+                    changes["due"] = next_slot(
+                        changes.get("windows", c.windows),
+                        changes.get("zone", c.zone),
+                        changes.get("days", c.days),
+                        now(),
+                    )
+            except ValueError as exc:
+                raise Notice(str(exc)) from None
         if field == "photo":
             changes["image"] = "photo"
         if field == "image" and value == "photo" and not c.photo:
@@ -202,7 +276,11 @@ class Store:
         if posted:
             query = query.where(Job.status == "posted")
         async with self.session() as s:
-            return list(await s.scalars(query.order_by(Job.id.desc()).limit(10)))
+            return list(
+                await s.scalars(
+                    query.order_by(Job.id.desc()).limit(40 if posted else 10)
+                )
+            )
 
     async def job(self, owner, jid):
         async with self.session() as s:
@@ -217,6 +295,44 @@ class Store:
                 raise Notice("Выпуск недоступен.")
             return row
 
+    async def rate(self, owner, jid, rating, comment=""):
+        if rating not in RATINGS or len(comment) > 300:
+            raise Notice("Проверь оценку и длину комментария.")
+        async with self.session.begin() as s:
+            changed = await s.execute(
+                update(Job)
+                .where(
+                    Job.id == jid,
+                    Job.channel.in_(select(Channel.id).where(Channel.owner == owner)),
+                    Job.text != "",
+                    Job.status.in_(("review", "draft", "posted", "rejected")),
+                )
+                .values(rating=rating, comment=comment)
+            )
+            if not changed.rowcount:
+                raise Notice("Выпуск недоступен для оценки.")
+
+    async def feedback(self, owner, cid):
+        async with self.session() as s:
+            own = select(Channel.id).where(Channel.owner == owner)
+            votes = await s.scalars(
+                select(Job.rating)
+                .where(Job.channel.in_(own), Job.rating != "")
+                .order_by(Job.id.desc())
+                .limit(60)
+            )
+            examples = await s.scalars(
+                select(Job)
+                .where(
+                    Job.channel.in_(own),
+                    Job.channel == cid,
+                    or_(Job.rating != "", Job.original != ""),
+                )
+                .order_by(Job.id.desc())
+                .limit(4)
+            )
+            return preferences(votes.all(), examples.all())
+
     async def enqueue(self, owner, cid, slot=None):
         try:
             async with self.session.begin() as s:
@@ -228,13 +344,36 @@ class Store:
                 )
                 if not c or not c.topic:
                     raise Notice("Укажи тему или обнови меню.")
+                mode = c.post_type
+                until = None
                 if slot is not None:
-                    c.due = now() + 3600 * c.interval
+                    if c.interval == -1:
+                        mode, until = window_at(c, slot)
+                        c.due = next_slot(
+                            c.windows, c.zone, c.days, max(now(), until - 1)
+                        )
+                        if now() >= until:
+                            return None
+                    else:
+                        c.due = now() + 3600 * c.interval
                 if await s.scalar(select(Job.id).where(Job.active == cid)):
                     if slot is not None:
                         return None
                     raise Notice("Уже есть активный выпуск. Открой его в меню канала.")
-                j = Job(channel=cid, active=cid, slot=slot, revision=c.revision)
+                recent = await s.scalars(
+                    select(Job.genre)
+                    .where(Job.channel == cid, Job.status == "posted")
+                    .order_by(Job.id.desc())
+                    .limit(2)
+                )
+                j = Job(
+                    channel=cid,
+                    active=cid,
+                    slot=slot,
+                    revision=c.revision,
+                    genre=choose_genre(mode, recent.all()),
+                    until=until,
+                )
                 s.add(j)
             return j
         except IntegrityError:
@@ -291,14 +430,17 @@ class Store:
         stmt = update(Job).where(
             Job.id == j.id, Job.version == j.version, Job.status == j.status
         )
+        if status == "posted":
+            fields["summary"] = summarize(j.text)
         if auto:
             stmt = stmt.where(
+                or_(Job.until.is_(None), Job.until > now()),
                 Job.slot.is_not(None),
                 Job.channel.in_(
                     select(Channel.id).where(
                         Channel.revision == j.revision,
                         Channel.auto.is_(True),
-                        Channel.interval > 0,
+                        Channel.interval != 0,
                     )
                 ),
             )
