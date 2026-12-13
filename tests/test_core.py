@@ -1,0 +1,137 @@
+import json
+import unittest
+from datetime import UTC, datetime, timedelta
+from typing import get_args
+from unittest.mock import AsyncMock
+
+import httpx
+from pydantic import SecretStr
+
+from autopost.contracts import Kind, Request, Source
+from autopost.core import TYPES, generate
+from autopost.feeds import rank
+from autopost.llm import Gateway
+
+NOW = datetime(2026, 12, 13, tzinfo=UTC)
+QUOTE = "Обсерватория открыла новый зал."
+SOURCE = Source(
+    title="Космос", summary=QUOTE, url="https://example.org/a", published=NOW
+)
+REQ = Request(topic="космос")
+DRAFT = {
+    "text": "Обсерватория открыла новый зал. Что там внутри?",
+    "evidence": [{"source": 1, "quote": QUOTE}],
+}
+OK = {"approved": True, "reason": "Проверено"}
+
+
+class Pipeline(unittest.IsolatedAsyncioTestCase):
+    async def run_case(self, req=REQ, draft=DRAFT, review=OK):
+        return await generate(
+            req,
+            None,
+            AsyncMock(side_effect=[draft, review]),
+            finder=AsyncMock(return_value=[SOURCE]),
+            now=NOW,
+        )
+
+    async def test_success(self):
+        self.assertEqual(set(TYPES), set(get_args(Kind)))
+        result = await self.run_case()
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.sources[result.evidence[0].source - 1], SOURCE)
+
+    async def test_bad_evidence(self):
+        for evidence in [
+            {"source": 2, "quote": QUOTE},
+            {"source": 1, "quote": "Это выдуманная фраза"},
+        ]:
+            self.assertEqual(
+                (await self.run_case(draft={**DRAFT, "evidence": [evidence]})).status,
+                "needs_review",
+            )
+
+    async def test_digest(self):
+        self.assertEqual(
+            (await self.run_case(Request(topic="космос", post_type="дайджест"))).status,
+            "needs_review",
+        )
+
+    async def test_review(self):
+        self.assertEqual(
+            (
+                await self.run_case(review={"approved": False, "reason": "Ошибка"})
+            ).status,
+            "needs_review",
+        )
+        self.assertEqual(
+            (
+                await self.run_case(review={"approved": "true", "reason": "Ошибка"})
+            ).status,
+            "error",
+        )
+
+    async def test_repeat(self):
+        self.assertEqual(
+            (
+                await self.run_case(Request(topic="космос", history=[DRAFT["text"]]))
+            ).status,
+            "no_content",
+        )
+
+    async def test_empty(self):
+        model = AsyncMock()
+        result = await generate(REQ, None, model, finder=AsyncMock(return_value=[]))
+        model.assert_not_called()
+        self.assertEqual(result.status, "no_content")
+        self.assertEqual(
+            (await self.run_case(draft={"skip": True})).status, "no_content"
+        )
+
+    def test_dates(self):
+        items = [
+            SOURCE.model_copy(update={"published": NOW + timedelta(hours=h)})
+            for h in (-37, 1)
+        ]
+        self.assertFalse(rank(items, REQ, NOW))
+        self.assertFalse(
+            rank([SOURCE], Request(topic="космос", used_urls=[str(SOURCE.url)]), NOW)
+        )
+        self.assertFalse(rank([SOURCE], Request(topic="погода"), NOW))
+        self.assertEqual(rank([SOURCE, SOURCE], REQ, NOW), [SOURCE])
+
+    async def test_transport(self):
+        replies = iter([DRAFT, OK])
+
+        def handle(r):
+            if r.url.host != "api.groq.com":
+                self.assertNotIn("Authorization", r.headers)
+                return httpx.Response(
+                    200,
+                    text=f"<rss><channel><item><title>Космос</title><link>https://example.org/a</link><description>{QUOTE}</description><pubDate>Sun, 13 Dec 2026 00:00:00 GMT</pubDate></item></channel></rss>",
+                )
+            self.assertEqual(r.headers["authorization"], "Bearer fake")
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": json.dumps(next(replies))}}],
+                    "usage": {"total_tokens": 10},
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as c:
+            gateway = Gateway(c, "groq", "test", SecretStr("fake"))
+            self.assertEqual((await generate(REQ, c, gateway, now=NOW)).status, "ok")
+            self.assertEqual(gateway.tokens, 20)
+
+    async def test_failure(self):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda r: httpx.Response(401, text="secret"))
+        ) as c:
+            model = Gateway(c, "groq", "test", SecretStr("fake"))
+            result = await generate(
+                REQ, c, model, finder=AsyncMock(return_value=[SOURCE])
+            )
+            self.assertEqual(result.status, "error")
+            self.assertNotIn("secret", result.reason)
+            self.assertEqual((await generate(REQ, c, model)).status, "error")
