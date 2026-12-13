@@ -102,6 +102,13 @@ async def route(desk, state, uid, data):
             menu.back(cid) if cid else [("🔙 Мои каналы", "home")]
         )
     key = int(parts[0])
+    if action == "read":
+        j, c = await store.job(uid, key)
+        if j.status != "posted":
+            raise Notice("Публикация недоступна.")
+        return j.text, menu.keyboard(
+            [("🔙 К памяти", f"memory:{c.id}:{int(parts[1])}")]
+        )
     if action in ("job", "cover", "dislike", "vote"):
         j, c = await store.job(uid, key)
         if action == "cover" and j.photo:
@@ -137,6 +144,10 @@ async def route(desk, state, uid, data):
             j = await desk.change(uid, key, version, action)
         return menu.job_screen(j, c)
     c = await store.channel(uid, key)
+    if action == "memory":
+        return menu.memory_screen(
+            c, await store.history(c.id, posted=True), int(parts[1])
+        )
     if action in ("schedule", "author", "content"):
         return menu.section(c, action)
     if action == "resume":

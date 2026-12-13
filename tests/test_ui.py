@@ -237,3 +237,38 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             await self.feed(callback="home")
         self.assertEqual(self.last_id, 102)
         self.assertIn(101, self.deleted)
+
+    async def test_memory_browser(self):
+        from autopost.db import Job
+
+        async with self.store.session.begin() as s:
+            for i in range(60):
+                s.add(
+                    Job(
+                        channel=self.cid,
+                        status="posted",
+                        revision=1,
+                        text=f"Статья {i}. " + "слово " * 80,
+                        changed=1600000000 + i * 30 * 86400,
+                    )
+                )
+            s.add(
+                Job(
+                    channel=self.cid,
+                    status="rejected",
+                    revision=1,
+                    text="Не публиковать",
+                )
+            )
+        archive = await self.store.history(self.cid, posted=True)
+        self.assertEqual(len(archive), 36)
+        history = await self.feed(callback=f"history:{self.cid}")
+        memory = await self.feed(
+            callback=history.reply_markup.inline_keyboard[0][0].callback_data
+        )
+        self.assertIn("Статья 59", memory.text)
+        self.assertNotIn("Не публиковать", memory.text)
+        full = await self.feed(
+            callback=memory.reply_markup.inline_keyboard[0][0].callback_data
+        )
+        self.assertEqual(full.text, archive[0].text)

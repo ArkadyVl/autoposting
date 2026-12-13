@@ -9,6 +9,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    func,
     inspect,
     or_,
     select,
@@ -278,11 +279,31 @@ class Store:
         if posted:
             query = query.where(Job.status == "posted")
         async with self.session() as s:
-            return list(
+            recent = list(
                 await s.scalars(
-                    query.order_by(Job.id.desc()).limit(40 if posted else 10)
+                    query.order_by(Job.id.desc()).limit(24 if posted else 10)
                 )
             )
+            if posted and len(recent) == 24:
+                # A bounded long-term index: one older publication per 30-day bucket.
+                latest = func.max(Job.id)
+                archive = (
+                    select(latest)
+                    .where(
+                        Job.channel == cid,
+                        Job.status == "posted",
+                        Job.id < recent[-1].id,
+                    )
+                    .group_by(Job.changed // (30 * 86400))
+                    .order_by(latest.desc())
+                    .limit(12)
+                )
+                recent.extend(
+                    await s.scalars(
+                        query.where(Job.id.in_(archive)).order_by(Job.id.desc())
+                    )
+                )
+            return recent
 
     async def job(self, owner, jid):
         async with self.session() as s:

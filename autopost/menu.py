@@ -7,7 +7,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .db import OPTIONS
 from .desk import links
-from .memory import RATINGS
+from .memory import RATINGS, Memory
 from .schedule import zone
 
 LABELS = {
@@ -239,6 +239,28 @@ def choices(c, field):
     )
 
 
+def memory_screen(c, history, page):
+    index = Memory(history).index
+    page = max(0, min(page, max(0, (len(index) - 1) // 6)))
+    window = index[page * 6 : page * 6 + 6]
+    lines = [
+        f"🧠 Память • {c.title}",
+        "Эти выжимки доступны автору. Нажми номер, чтобы открыть полный текст.",
+    ]
+    if not window:
+        lines.append("Здесь появятся посты, опубликованные через бота.")
+    lines.extend(
+        f"📌 #{item['id']}  ·  {item['date']}\n{item['summary']}" for item in window
+    )
+    entries = [(f"📖 #{item['id']}", f"read:{item['id']}:{page}") for item in window]
+    nav = []
+    if page:
+        nav.append(("⬅️ Новее", f"memory:{c.id}:{page - 1}"))
+    if (page + 1) * 6 < len(index):
+        nav.append(("➡️ Раньше", f"memory:{c.id}:{page + 1}"))
+    return "\n\n".join(lines), keyboard(entries[:3], entries[3:], nav, back(c.id))
+
+
 def history_screen(c, jobs):
     rows = []
     for j in jobs:
@@ -246,7 +268,9 @@ def history_screen(c, jobs):
         if j.status == "skipped":
             label = "⏭️ " + j.reason.partition(".")[0][:28]
         rows.append([(f"{label} · #{j.id} · {date(j.changed, c.zone)}", f"job:{j.id}")])
-    return f"📜 {c.title}\nПоследние выпуски · {c.zone}", keyboard(*rows, back(c.id))
+    return f"📜 {c.title}\nПоследние выпуски · {c.zone}", keyboard(
+        [("🧠 Память канала", f"memory:{c.id}:0")], *rows, back(c.id)
+    )
 
 
 def rating_screen(j):
@@ -280,7 +304,7 @@ def job_screen(j, c):
         rows.append([("🖼 Обложка", f"cover:{j.id}")])
     if j.text and j.status in ("draft", "review", "posted", "rejected"):
         rows.append(
-            [("👍 Нравится", f"vote:{j.id}:0"), ("👎 Доработать", f"dislike:{j.id}")]
+            [("👍 Нравится", f"vote:{j.id}:0"), ("👎 Не нравится", f"dislike:{j.id}")]
         )
     info = f"{STATUS[j.status]}  #{j.id}  •  {c.title}\n{date(j.changed, c.zone)} {c.zone} · {j.tokens} токенов"
     if j.genre:
