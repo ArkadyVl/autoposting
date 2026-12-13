@@ -2,10 +2,11 @@
 
 import unittest
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot, Dispatcher
-from aiogram.methods import EditMessageText, SendMessage
+from aiogram.methods import DeleteMessage, EditMessageText, SendMessage, SendPhoto
 from aiogram.types import Update
 
 from autopost.contracts import Source
@@ -23,10 +24,18 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.bot = Bot("42:fake")
         self.addAsyncCleanup(self.bot.session.close)
         self.sent = []
+        self.deleted = []
+        self.last_id = 100
 
         async def fake(bot, method, **kwargs):
-            if isinstance(method, (SendMessage, EditMessageText)):
+            if isinstance(method, DeleteMessage):
+                self.deleted.append(method.message_id)
+            if isinstance(method, (SendMessage, SendPhoto)):
+                self.last_id += 1
+            if isinstance(method, (SendMessage, EditMessageText, SendPhoto)):
                 self.sent.append(method)
+
+                return SimpleNamespace(message_id=self.last_id)
             return True
 
         self.bot.session = AsyncMock(side_effect=fake)
@@ -38,7 +47,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
     async def feed(self, text=None, callback=None, uid=100):
         user = {"id": uid, "is_bot": False, "first_name": "Demo"}
         msg = {
-            "message_id": 101,
+            "message_id": self.last_id if callback else 900 + len(self.sent),
             "date": 1700000000,
             "chat": {"type": "private", "id": uid},
             "from": user,
@@ -142,7 +151,6 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("Опубликовать", check.text)
         button = check.reply_markup.inline_keyboard[0][0].callback_data
-        from types import SimpleNamespace
 
         with (
             patch.object(self.app, "rights", new=AsyncMock()) as rights,
@@ -158,3 +166,74 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("устарела", again.text)
             send.assert_awaited_once()
             rights.assert_awaited_once_with(100, -1001111111111)
+
+    async def test_single_panel_and_deferred_notification(self):
+        from autopost.screen import present
+
+        await self.feed("/start")
+        await self.feed(callback=f"field:{self.cid}:topic")
+        await present(self.app, 100, ("Готово", None), notification=44)
+        self.assertEqual(len(self.sent), 2)
+        invalid = await self.feed("А")
+        self.assertIn("длину", invalid.text)
+        self.assertIn(902, self.deleted)
+        result = await self.feed("Экономика")
+        self.assertIn(903, self.deleted)
+        self.assertTrue(
+            all(
+                isinstance(m, EditMessageText) and m.message_id == 101
+                for m in self.sent[1:]
+            )
+        )
+        self.assertNotIn("Введи новое значение", result.text)
+        self.assertEqual(
+            result.reply_markup.inline_keyboard[-1][0].callback_data, "job:44"
+        )
+        await present(self.app, 100, ("Выпуск", None), notification=45)
+        self.assertIn(101, self.deleted)
+        self.assertEqual(self.last_id, 102)
+
+    async def test_cover_cleanup_and_feedback(self):
+        await self.feed("/start")
+        await self.store.configure(100, self.cid, "topic", "Физика")
+        j = await self.store.enqueue(100, self.cid)
+        j = await self.store.transition(j, "draft", text="Текст", photo="file-id")
+        await self.feed(callback=f"cover:{j.id}")
+        self.assertIsInstance(self.sent[-1], SendPhoto)
+        self.assertIn(101, self.deleted)
+        await self.feed(callback=f"job:{j.id}")
+        self.assertIn(102, self.deleted)
+        await self.feed(callback=f"dislike:{j.id}")
+        await self.feed(callback=f"vote:{j.id}:8")
+        view = await self.feed("Хочу больше примеров из быта")
+        self.assertIn("другое", view.text)
+        self.assertIn(905, self.deleted)
+        stats = await self.feed(callback=f"stats:{self.cid}")
+        self.assertIn("Другое — 1", stats.text)
+
+    async def test_window_editor(self):
+        await self.feed("/start")
+        await self.store.configure(100, self.cid, "topic", "Физика")
+        await self.feed(callback=f"field:{self.cid}:zone")
+        await self.feed("Europe/Moscow")
+        await self.feed(callback=f"field:{self.cid}:windows")
+        await self.feed("08:00-10:00 мнение\n19:00-20:30 микс")
+        view = await self.feed(callback=f"schedule:{self.cid}")
+        self.assertIn("Europe/Moscow", view.text)
+        self.assertIn("19:00-20:30 микс", view.text)
+        self.assertIn("По окнам", view.text)
+
+    async def test_menu_missing(self):
+        from aiogram.exceptions import TelegramBadRequest
+
+        await self.feed("/start")
+        with patch.object(
+            self.bot,
+            "edit_message_text",
+            side_effect=TelegramBadRequest(
+                method=EditMessageText(text="x"), message="message to edit not found"
+            ),
+        ):
+            await self.feed(callback="home")
+        self.assertEqual(self.last_id, 102)
+        self.assertIn(101, self.deleted)

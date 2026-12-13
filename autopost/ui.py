@@ -6,20 +6,25 @@ from contextlib import suppress
 
 from aiogram import F, Router
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import menu
 from .db import OPTIONS, TEXT_FIELDS, Notice
+from .memory import RATINGS
 from .newsroom import gateway
+from .screen import discard, present
+from .stats import report
 
 
 async def prompt(state, action, cid=0, **data):
     await state.set_state("input")
     await state.set_data({"action": action, "cid": cid, **data})
-    if action == "add":
+    if action == "comment":
+        text = "💬 Что изменить? До 300 знаков. Комментарий увидит модель при подготовке следующих постов канала."
+    elif action == "add":
         text = "Добавь бота администратором с правом публикации. Пришли @имя, ID вида -100… или перешли пост из своего канала."
     elif action == "edit":
         text = "Пришли новую версию поста целиком. Ссылки на источники останутся."
@@ -32,8 +37,19 @@ async def prompt(state, action, cid=0, **data):
         )
         if action == "sample":
             text += "\nОтправь «-», чтобы очистить пример."
+    tips = {
+        "topic": "Ключевые слова для поиска. Например, экономика, налоги, ставки и банки.",
+        "zone": "Пришли название из базы IANA, например Europe/Moscow или Asia/Yekaterinburg.",
+        "windows": "Замени расписание одним сообщением. От 1 до 12 окон, минимум 10 минут. Жанр можно пропустить. Пример\n08:00-10:00 новость\n13:00-15:00 мнение\n19:00-21:00 микс",
+        "voice": "Опиши характер и манеру речи автора. Пример — спокойный скептик, ценит конкретику и самоиронию.",
+        "notes": "Только реальные эпизоды, которые можно отправить модели и опубликовать. Не добавляй чужие личные данные.",
+    }
+    if action in tips:
+        text += "\n\n" + tips[action]
+    if action in ("voice", "notes"):
+        text += "\nОтправь «-», чтобы очистить."
     return text + "\n\nДля отмены нажми кнопку ниже.", menu.keyboard(
-        menu.back(cid) if cid else [("Отмена", "home")]
+        menu.back(cid) if cid else [("🔙 Отмена", "home")]
     )
 
 
@@ -62,7 +78,7 @@ async def select_option(desk, state, uid, c, field, index, confirmed):
         return warnings.get(
             str(value), warnings["auto"]
         ) + f"\n\nКанал • {c.title}", menu.keyboard(
-            [("Подтверждаю", f"yes:{c.id}:{field}:{index}")], menu.back(c.id)
+            [("✅ Подтверждаю", f"yes:{c.id}:{field}:{index}")], menu.back(c.id)
         )
     await desk.store.configure(uid, c.id, field, value)
     return await menu.channel(desk.store, uid, c.id)
@@ -78,11 +94,30 @@ async def route(desk, state, uid, data):
         return await menu.home(store, uid, int(parts[0]) if parts else 0)
     if action == "add":
         return await prompt(state, "add")
+    if action == "stats":
+        cid = int(parts[0]) if parts else None
+        if cid:
+            await store.channel(uid, cid)
+        return await report(store, uid, cid), menu.keyboard(
+            menu.back(cid) if cid else [("🔙 Мои каналы", "home")]
+        )
     key = int(parts[0])
-    if action == "job":
+    if action in ("job", "cover", "dislike", "vote"):
         j, c = await store.job(uid, key)
-        if j.photo:
-            await desk.bot.send_photo(uid, j.photo)
+        if action == "cover" and j.photo:
+            return (
+                f"🖼 {c.title} · #{j.id}",
+                menu.keyboard([("🔙 К выпуску", f"job:{key}")]),
+                j.photo,
+            )
+        if action == "dislike":
+            return menu.rating_screen(j)
+        if action == "vote":
+            rating = RATINGS[int(parts[1])]
+            if rating == "другое":
+                return await prompt(state, "comment", c.id, jid=key)
+            await store.rate(uid, key, rating)
+            j, c = await store.job(uid, key)
         return menu.job_screen(j, c)
     if action in ("confirm", "send", "edit", "reject", "confirmed", "closed"):
         version = int(parts[1])
@@ -91,8 +126,8 @@ async def route(desk, state, uid, data):
             raise Notice("Кнопка устарела. Открой выпуск в меню.")
         if action == "confirm":
             return f"Опубликовать в «{c.title}»?\n\n{j.text}", menu.keyboard(
-                [("Да, опубликовать", f"send:{key}:{version}")],
-                [("‹ Вернуться", f"job:{key}")],
+                [("✅ Да, опубликовать", f"send:{key}:{version}")],
+                [("🔙 Вернуться", f"job:{key}")],
             )
         if action == "edit":
             return await prompt(state, "edit", c.id, jid=key, version=version)
@@ -102,6 +137,11 @@ async def route(desk, state, uid, data):
             j = await desk.change(uid, key, version, action)
         return menu.job_screen(j, c)
     c = await store.channel(uid, key)
+    if action in ("schedule", "author", "content"):
+        return menu.section(c, action)
+    if action == "resume":
+        await store.configure(uid, key, "windows", c.windows)
+        return await menu.channel(store, uid, key)
     if action == "field":
         field = parts[1]
         if field in TEXT_FIELDS:
@@ -116,23 +156,11 @@ async def route(desk, state, uid, data):
     if action == "new":
         await store.enqueue(uid, key)
     elif action == "history":
-        jobs = await store.history(key)
-        return f"{c.title}  /  Последние выпуски", menu.keyboard(
-            *[
-                [
-                    (
-                        f"#{j.id} · {menu.STATUS[j.status]} · {menu.date(j.changed)}",
-                        f"job:{j.id}",
-                    )
-                ]
-                for j in jobs
-            ],
-            menu.back(key),
-        )
+        return menu.history_screen(c, await store.history(key))
     elif action == "remove":
         return (
             f"Отключить «{c.title}» и удалить его настройки и историю из базы? Посты в Telegram останутся.",
-            menu.keyboard([("Да, отключить", f"drop:{key}")], menu.back(key)),
+            menu.keyboard([("🗑 Да, отключить", f"drop:{key}")], menu.back(key)),
         )
     elif action == "drop":
         await store.disconnect(uid, key)
@@ -166,6 +194,12 @@ async def receive(desk, state, m):
             raise Notice("Пришли @имя, ID или пересланный пост из канала.")
         c = await desk.connect(uid, handle)
         cid = c.id
+    elif action == "comment":
+        if not text:
+            raise Notice("Нужен текст комментария.")
+        await desk.store.rate(uid, data["jid"], "другое", text)
+        await state.clear()
+        return menu.job_screen(*await desk.store.job(uid, data["jid"]))
     elif action == "edit":
         j = await desk.change(uid, data["jid"], data["version"], "edit", text)
         await state.clear()
@@ -178,7 +212,10 @@ async def receive(desk, state, m):
         if not text:
             raise Notice("Нужно текстовое сообщение.")
         await desk.store.configure(
-            uid, cid, action, "" if action == "sample" and text == "-" else text
+            uid,
+            cid,
+            action,
+            "" if action in ("sample", "voice", "notes") and text == "-" else text,
         )
     await state.clear()
     return await menu.channel(desk.store, uid, cid)
@@ -189,34 +226,54 @@ def router(desk):
 
     @r.message(F.chat.type == ChatType.PRIVATE)
     async def message(m: Message, state: FSMContext):
+        uid = m.from_user.id
+        editing = bool(await state.get_state())
         try:
-            text, kb = await receive(desk, state, m)
+            screen = await receive(desk, state, m)
         except Notice as err:
-            text, kb = str(err) + "\nПопробуй ещё раз или нажми /start.", None
-        except (TelegramAPIError, SQLAlchemyError):
-            text, kb = (
-                "Не удалось выполнить действие. Проверь канал и права бота. /start",
-                None,
+            screen = (
+                f"⚠️ {err}\nПопробуй ещё раз.",
+                menu.keyboard([("🔙 Отмена", "home")]),
             )
-        await m.answer(text, reply_markup=kb, disable_web_page_preview=True)
+        except (TelegramAPIError, SQLAlchemyError):
+            screen = (
+                "⚠️ Не удалось выполнить действие. Проверь канал и права бота.",
+                menu.keyboard([("🔙 Мои каналы", "home")]),
+            )
+        finally:
+            if editing or (m.text or "").startswith("/"):
+                await discard(desk.bot, uid, m.message_id)
+        if uid not in desk.allowed:
+            await m.answer(screen[0])
+            return
+        await present(desk, uid, screen, waiting=bool(await state.get_state()))
 
     @r.callback_query(F.message.chat.type == ChatType.PRIVATE)
     async def callback(q: CallbackQuery, state: FSMContext):
         with suppress(TelegramAPIError):
             await q.answer()
-        if not isinstance(q.message, Message) or not q.data:
+        if (
+            not isinstance(q.message, Message)
+            or not q.data
+            or q.from_user.id not in desk.allowed
+        ):
             return
+        uid = q.from_user.id
         try:
-            text, kb = await route(desk, state, q.from_user.id, q.data)
-            await q.message.edit_text(
-                text, reply_markup=kb, disable_web_page_preview=True
-            )
+            screen = await route(desk, state, uid, q.data)
         except Notice as err:
-            await q.message.answer(str(err) + "\n/start")
-        except TelegramBadRequest as err:
-            if "message is not modified" not in err.message:
-                await q.message.answer("Проверь права и открой меню заново. /start")
+            screen = (f"⚠️ {err}", menu.keyboard([("🔙 Мои каналы", "home")]))
         except (TelegramAPIError, SQLAlchemyError, ValueError, KeyError, IndexError):
-            await q.message.answer("Не удалось обновить меню. Проверь историю. /start")
+            screen = (
+                "⚠️ Не удалось обновить меню. Проверь историю.",
+                menu.keyboard([("🔙 Мои каналы", "home")]),
+            )
+        await present(
+            desk,
+            uid,
+            screen,
+            source=q.message.message_id,
+            waiting=bool(await state.get_state()),
+        )
 
     return r

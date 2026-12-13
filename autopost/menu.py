@@ -1,26 +1,35 @@
 """Private Telegram screens shared by polling and worker notifications."""
 
 import os
-from datetime import UTC, datetime
+from datetime import datetime
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .db import OPTIONS
 from .desk import links
+from .memory import RATINGS
+from .schedule import zone
 
 LABELS = {
-    "topic": "Тема",
-    "audience": "Аудитория",
-    "language": "Язык",
-    "style": "Стиль",
-    "sample": "Пример текста",
-    "post_type": "Тип поста",
-    "interval": "Расписание",
-    "hours": "Свежесть",
-    "max_chars": "Длина",
-    "image": "Обложка",
-    "personal": "Профиль ИИ",
-    "auto": "Публикация",
+    "topic": "🎯 Тематика канала",
+    "audience": "👥 Аудитория",
+    "language": "🌍 Язык",
+    "style": "✍️ Стиль",
+    "sample": "📖 Пример поста",
+    "post_type": "📚 Тип поста",
+    "interval": "⏱ Интервал",
+    "hours": "🗞 Свежесть",
+    "max_chars": "📏 Длина",
+    "image": "🖼 Обложка",
+    "personal": "🧠 Профиль ИИ",
+    "auto": "🚀 Публикация",
+    "voice": "🎭 Характер",
+    "notes": "📓 Из жизни",
+    "profanity": "🌶 Лексика",
+    "fallback": "💡 Если нет новостей",
+    "zone": "🌐 Часовой пояс",
+    "days": "📅 Дни недели",
+    "windows": "🕰 Окна публикаций",
 }
 IMAGES = {
     "none": "Без фото",
@@ -29,18 +38,34 @@ IMAGES = {
     "ai": "ИИ • платно",
 }
 STATUS = {
-    "queued": "В очереди",
-    "writing": "Готовится",
-    "draft": "Черновик",
-    "review": "Нужна проверка",
-    "sending": "Отправляется",
-    "uncertain": "Проверь доставку",
-    "posted": "Опубликован",
-    "rejected": "Отклонён",
-    "failed": "Ошибка",
-    "skipped": "Пропущен",
-    "closed": "Закрыт",
+    "queued": "⏳ В очереди",
+    "writing": "✍️ Готовится",
+    "draft": "📝 Черновик",
+    "review": "🔎 Нужна проверка",
+    "sending": "📤 Отправляется",
+    "uncertain": "⚠️ Проверь доставку",
+    "posted": "✅ Опубликован",
+    "rejected": "❌ Отклонён",
+    "failed": "⚠️ Ошибка",
+    "skipped": "⏭️ Пропущен",
+    "closed": "🔒 Закрыт",
 }
+GENRE_ICON = {
+    "новость": "📰",
+    "юмор": "😂",
+    "сатира": "🎭",
+    "совет": "💡",
+    "интересный факт": "🔍",
+    "разбор": "🧐",
+    "дайджест": "🗂",
+    "миф или правда": "⚖️",
+    "прогноз": "🔮",
+    "мнение": "💭",
+    "контраргумент": "🔥",
+    "микс": "🎲",
+    "пропустить": "⏭️",
+}
+RATING_ICONS = ("👍", "🥱", "🤖", "🎯", "😂", "📏", "❌", "💭", "💬")
 
 
 def keyboard(*rows):
@@ -54,7 +79,11 @@ def keyboard(*rows):
 
 
 def back(cid):
-    return [("‹ К каналу", f"channel:{cid}")]
+    return [("🔙 К каналу", f"channel:{cid}")]
+
+
+def fields(cid, *names):
+    return [(LABELS[name], f"field:{cid}:{name}") for name in names]
 
 
 def value_label(field, value):
@@ -65,36 +94,43 @@ def value_label(field, value):
     if field == "image":
         return IMAGES[value]
     if field == "interval":
+        if value == -1:
+            return "По окнам"
         return f"Каждые {value} ч" if value else "Выключено"
     if field == "hours":
         return f"{value} ч"
     return str(value).capitalize()
 
 
-def date(stamp):
-    return datetime.fromtimestamp(stamp, UTC).strftime("%d.%m %H:%M UTC")
+def date(stamp, timezone="UTC"):
+    return datetime.fromtimestamp(stamp, zone(timezone)).strftime("%d.%m %H:%M")
 
 
 async def home(store, owner, page=0):
     channels = await store.channels(owner)
     page = min(max(0, page), max(0, (len(channels) - 1) // 8))
     rows = [
-        [(f"{'●' if c.interval else '○'}  {c.title[:42]}", f"channel:{c.id}")]
+        [(f"{'🟢' if c.interval else '⏸️'} {c.title[:42]}", f"channel:{c.id}")]
         for c in channels[page * 8 : page * 8 + 8]
     ]
     nav = []
     if page:
-        nav.append(("‹", f"home:{page - 1}"))
+        nav.append(("⬅️ Назад", f"home:{page - 1}"))
     if (page + 1) * 8 < len(channels):
-        nav.append(("›", f"home:{page + 1}"))
+        nav.append(("➡️ Далее", f"home:{page + 1}"))
     return (
-        "AutoPost  /  Мои каналы\n\n"
+        "📢 AutoPost  •  Мои каналы\n\n"
         + (
-            "●  Расписание активно"
+            "🟢 По расписанию    ⏸️ Вручную"
             if channels
             else "Добавь бота в канал администратором с правом публикации. Затем подключи канал."
         ),
-        keyboard(*rows, nav, [("＋ Подключить канал", "add")]),
+        keyboard(
+            *rows,
+            nav,
+            [("➕ Подключить канал", "add")],
+            [("📊 Моя статистика", "stats")],
+        ),
     )
 
 
@@ -102,56 +138,126 @@ async def channel(store, owner, cid):
     c = await store.channel(owner, cid)
     history = await store.history(c.id)
     active = next((j for j in history if j.active), None)
-    prefix = f"PERSONAL_{owner}_" if c.personal else ""
-    provider = os.getenv(prefix + "PROVIDER", "—" if c.personal else "groq")
-    model = os.getenv(prefix + "MODEL", "—" if c.personal else "openai/gpt-oss-120b")
     limit = min(950, c.max_chars) if c.image != "none" else c.max_chars
-    text = f"{c.title}\n\n{c.topic or 'Задай тему первого выпуска'}\n{c.post_type.capitalize()} · {c.language} · до {limit} зн.\n\nАудитория — {c.audience}\nСтиль — {c.style}\nПример — {'добавлен' if c.sample else 'нет'}\nМатериалы за {c.hours} ч\nОбложка — {IMAGES[c.image]}\nИИ — {value_label('personal', c.personal)} · {provider[:32]}\n{model[:100]}\n\n{value_label('auto', c.auto)} · {value_label('interval', c.interval)}"
+    text = (
+        f"📢 {c.title}\n\n🎯 {c.topic or 'Задай тематику первого выпуска'}\n"
+        f"{GENRE_ICON.get(c.post_type, '📚')} {c.post_type.capitalize()} · {c.language} · до {limit} зн.\n"
+        f"🖼 {IMAGES[c.image]} · 🗞 {c.hours} ч\n\n"
+        f"🚀 {value_label('auto', c.auto)}\n🕒 Расписание · {value_label('interval', c.interval)}"
+    )
     if c.due:
-        text += "\nСледующий запуск " + date(c.due)
+        text += f"\nСледующий запуск {date(c.due, c.zone)} · {c.zone}"
     if active:
-        text += "\nПока выпуск открыт, новые запуски пропускаются."
-        top = (f"#{active.id}  •  {STATUS[active.status]}", f"job:{active.id}")
+        text += "\nПока выпуск открыт, следующие запуски пропускаются."
+        top = (f"{STATUS[active.status]}  #{active.id}", f"job:{active.id}")
     elif c.topic:
-        top = ("✦ Создать черновик", f"new:{cid}")
+        top = ("📝 Создать черновик", f"new:{cid}")
     else:
-        top = ("Задать тему", f"field:{cid}:topic")
-    rows = [
-        [(LABELS[f], f"field:{cid}:{f}") for f in pair]
-        for pair in (
-            ("topic", "post_type"),
-            ("audience", "style"),
-            ("language", "sample"),
-            ("hours", "max_chars"),
-            ("image", "personal"),
-            ("interval", "auto"),
-        )
-    ]
+        top = ("🎯 Задать тематику", f"field:{cid}:topic")
     return text, keyboard(
         [top],
-        *rows,
-        [("История", f"history:{cid}"), ("Отключить", f"remove:{cid}")],
-        [("‹ Мои каналы", "home")],
+        fields(cid, "topic", "post_type"),
+        [("🎭 Автор", f"author:{cid}"), ("⚙️ Контент", f"content:{cid}")],
+        [("🕒 Расписание", f"schedule:{cid}"), *fields(cid, "auto")],
+        [("📜 История", f"history:{cid}"), ("📊 Статистика", f"stats:{cid}")],
+        [("🔙 Мои каналы", "home"), ("🗑 Отключить", f"remove:{cid}")],
     )
+
+
+def section(c, action):
+    cid = c.id
+    if action == "author":
+        text = (
+            f"🎭 Автор  •  {c.title}\n\n👥 {c.audience}\n✍️ {c.style}\n🎭 {c.voice or 'Характер не задан'}\n"
+            f"🌶 Лексика — {c.profanity}\n📖 Пример — {'добавлен' if c.sample else 'нет'}\n"
+            f"📓 Заметки — {'добавлены' if c.notes else 'нет'}"
+        )
+        rows = [
+            fields(cid, "voice", "style"),
+            fields(cid, "audience", "profanity"),
+            fields(cid, "sample", "notes"),
+        ]
+    elif action == "content":
+        prefix = f"PERSONAL_{c.owner}_" if c.personal else ""
+        provider = os.getenv(prefix + "PROVIDER", "—" if c.personal else "groq")
+        model = os.getenv(
+            prefix + "MODEL", "—" if c.personal else "openai/gpt-oss-120b"
+        )
+        text = (
+            f"⚙️ Контент  •  {c.title}\n\n🌍 {c.language} · до {c.max_chars} зн.\n"
+            f"🖼 {IMAGES[c.image]} · 🗞 {c.hours} ч\n💡 Если нет новостей — {c.fallback}\n"
+            f"🧠 {value_label('personal', c.personal)} · {provider[:32]}\n{model[:100]}"
+        )
+        rows = [
+            fields(cid, "language", "max_chars"),
+            fields(cid, "hours", "image"),
+            fields(cid, "fallback"),
+            fields(cid, "personal"),
+        ]
+    else:
+        text = (
+            f"🕒 Расписание  •  {c.title}\n\n{value_label('interval', c.interval)} · {c.zone}\n"
+            f"Окна ({c.days})\n{c.windows or 'Пока нет окон'}\n\n"
+            "Окна и фиксированный интервал заменяют друг друга. Дни недели действуют только для окон."
+        )
+        if c.due:
+            text += f"\nСледующий запуск {date(c.due, c.zone)}"
+        rows = [
+            fields(cid, "windows"),
+            fields(cid, "zone", "days"),
+            fields(cid, "interval"),
+        ]
+        if c.windows and c.interval != -1:
+            rows.append([("▶️ Включить сохранённые окна", f"resume:{cid}")])
+        if c.interval:
+            rows.append([("⏸️ Остановить", f"set:{cid}:interval:0")])
+    return text, keyboard(*rows, back(cid))
 
 
 def choices(c, field):
     options = OPTIONS[field]
-    buttons = [
-        (
-            ("✓ " if getattr(c, field) == v else "") + value_label(field, v),
-            f"set:{c.id}:{field}:{i}",
+    buttons = []
+    for i, v in enumerate(options):
+        icon = (
+            "✅"
+            if getattr(c, field) == v
+            else GENRE_ICON.get(v, LABELS[field].split()[0])
         )
-        for i, v in enumerate(options)
-    ]
+        buttons.append((f"{icon} {value_label(field, v)}", f"set:{c.id}:{field}:{i}"))
     notes = {
-        "image": "Только с правами на изображение. Фото из статьи берётся из og:image. Для ИИ нужен отдельный ключ. Подпись до 950 знаков.",
+        "image": "Используй только изображения с разрешением. Подпись до 950 знаков. У колонок нет фото из статьи.",
         "auto": "Ручной запуск всегда создаёт черновик. Автопубликация действует только по расписанию.",
-        "interval": "Первый запуск через выбранный интервал. Для паузы выбери «Выключено».",
+        "interval": "Первый запуск через выбранный интервал. Заменяет окна.",
         "personal": "Личный профиль настраивается на сервере. Никогда не присылай ключи боту.",
+        "post_type": "💭 Мнение и 🔥 Контраргумент — колонки без новостного повода.\n🎲 Микс — 45% мнений, 15% контраргументов, 20% новостей, 10% разборов, по 5% юмора и сатиры.",
+        "fallback": "Если нет свежего повода, можно написать субъективную колонку без источников. При автопубликации она тоже может выйти автоматически.",
+        "profanity": "«Иногда» допускает мат по ситуации. «Крепко» просит одно уместное выражение без цензуры. Для деликатных тем остаётся сдержанный тон.",
+        "days": "Выбери дни для окон. Фиксированный интервал не изменится.",
     }
     return LABELS[field] + "\n\n" + notes.get(field, "Выбери вариант."), keyboard(
         *(buttons[i : i + 2] for i in range(0, len(buttons), 2)), back(c.id)
+    )
+
+
+def history_screen(c, jobs):
+    rows = []
+    for j in jobs:
+        label = STATUS[j.status]
+        if j.status == "skipped":
+            label = "⏭️ " + j.reason.partition(".")[0][:28]
+        rows.append([(f"{label} · #{j.id} · {date(j.changed, c.zone)}", f"job:{j.id}")])
+    return f"📜 {c.title}\nПоследние выпуски · {c.zone}", keyboard(*rows, back(c.id))
+
+
+def rating_screen(j):
+    buttons = [
+        (f"{RATING_ICONS[i]} {r.capitalize()}", f"vote:{j.id}:{i}")
+        for i, r in enumerate(RATINGS)
+        if i
+    ]
+    return "👎 Что изменить в следующих постах?", keyboard(
+        *(buttons[i : i + 2] for i in range(0, len(buttons), 2)),
+        [("🔙 К выпуску", f"job:{j.id}")],
     )
 
 
@@ -160,23 +266,32 @@ def job_screen(j, c):
     rows = []
     if j.status in ("draft", "review"):
         rows = [
-            [("Опубликовать…", "confirm:" + token), ("Изменить", "edit:" + token)],
-            [("Отклонить", "reject:" + token)],
+            [("✅ Опубликовать", "confirm:" + token), ("✏️ Изменить", "edit:" + token)],
+            [("❌ Отклонить", "reject:" + token)],
         ]
     elif j.status == "uncertain":
         rows = [
-            [("Уже опубликован", "confirmed:" + token)],
-            [("Нет в канале • закрыть", "closed:" + token)],
+            [("✅ Уже опубликован", "confirmed:" + token)],
+            [("🗑 Нет в канале • закрыть", "closed:" + token)],
         ]
     elif j.active:
-        rows = [[("Обновить", f"job:{j.id}")]]
-    info = f"{c.title}  /  #{j.id}  •  {STATUS[j.status]}\n{date(j.changed)} · {j.tokens} токенов"
+        rows = [[("🔄 Обновить", f"job:{j.id}")]]
+    if j.photo:
+        rows.append([("🖼 Обложка", f"cover:{j.id}")])
+    if j.text and j.status in ("draft", "review", "posted", "rejected"):
+        rows.append(
+            [("👍 Нравится", f"vote:{j.id}:0"), ("👎 Доработать", f"dislike:{j.id}")]
+        )
+    info = f"{STATUS[j.status]}  #{j.id}  •  {c.title}\n{date(j.changed, c.zone)} {c.zone} · {j.tokens} токенов"
+    if j.genre:
+        info += "\n📚 " + j.genre.capitalize()
+    if j.rating:
+        info += "\n💬 Твоя оценка — " + j.rating
     if j.reason:
         info += "\n\n" + j.reason[:500]
     if j.active and j.revision != c.revision:
         info += "\nНастройки изменились после создания выпуска."
     if j.text:
-        # Keep the complete draft visible, even after a long manual edit.
         if len(info) + len(j.text) > 4090:
             info = f"#{j.id} • {STATUS[j.status]}"
         info += "\n\n" + j.text
@@ -188,9 +303,6 @@ def job_screen(j, c):
 
 
 async def notify(desk, j, c):
-    text, markup = job_screen(j, c)
-    if j.photo and j.active and c.image == "photo":
-        await desk.bot.send_photo(c.owner, j.photo)
-    await desk.bot.send_message(
-        c.owner, text, reply_markup=markup, disable_web_page_preview=True
-    )
+    from .screen import present
+
+    await present(desk, c.owner, job_screen(j, c), notification=j.id)

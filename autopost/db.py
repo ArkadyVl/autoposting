@@ -96,6 +96,7 @@ class Job(Base):
 
 class Panel(Base):
     __tablename__ = "panels"
+    lease: Mapped[int] = mapped_column(BigInteger, server_default="0")
     owner: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     bot: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     message: Mapped[int | None] = mapped_column(BigInteger)
@@ -114,6 +115,7 @@ def upgrade(conn):
             Channel.__table__,
             ("voice", "notes", "profanity", "fallback", "zone", "days", "windows"),
         ),
+        (Panel.__table__, ("lease",)),
         (Job.__table__, ("genre", "until", "summary", "rating", "comment", "original")),
     ):
         existing = {col["name"] for col in schema.get_columns(table.name)}

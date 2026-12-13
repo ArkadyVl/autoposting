@@ -8,6 +8,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .db import Notice, now
 from .editorial import COLUMNS
+from .screen import discard
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +20,7 @@ def links(urls):
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="Источник" if len(urls) == 1 else f"Источник {n}", url=u
+                    text="🔗 Источник" if len(urls) == 1 else f"🔗 Источник {n}", url=u
                 )
             ]
             for n, u in enumerate(urls[:5], 1)
@@ -97,9 +98,10 @@ class Desk:
                         if not media:
                             raise Notice("Нет фото")
                         msg = await self.bot.send_photo(
-                            c.owner, media, caption=f"Обложка • {c.title} • #{job.id}"
+                            c.owner, media, disable_notification=True
                         )
                         photo = msg.photo[-1].file_id
+                        await discard(self.bot, c.owner, msg.message_id)
                     if not photo or not fits(result.text, photo):
                         raise Notice("Нет подходящей обложки")
                 except Exception as exc:  # noqa: BLE001 - isolate external calls without logging secrets
