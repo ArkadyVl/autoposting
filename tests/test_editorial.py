@@ -4,9 +4,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from autopost.contracts import Request, Source
+from autopost.core import TYPES
 from autopost.feeds import rank
 from autopost.memory import Memory, summarize
 from autopost.newsroom import Newsroom
+from autopost.presets import blog_rhythm
 
 TEXT = "Я бы сначала посчитал, сколько стоит мой свободный вечер. Только потом стал бы обсуждать скидки."
 OK = {"approved": True, "reason": "Проверено"}
@@ -26,6 +28,7 @@ DRAFT = {
 class EditorialTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.c = SimpleNamespace(
+            author_preset="standard",
             topic="Экономика",
             post_type="мнение",
             audience="студенты",
@@ -62,6 +65,91 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
             return await Newsroom(None).write(
                 self.c, [self.old], {"owner_feedback": {"скучно": 1}}
             )
+
+    async def test_blog_short_news_still_needs_evidence_and_review(self):
+        self.c.post_type = "новость"
+        draft = {
+            "text": "банк поменял условия кредитов",
+            "evidence": [{"source": 1, "passage": 1}],
+        }
+        result, *_ = await self.write([draft, draft], [SOURCE])
+        self.assertEqual(result.status, "error")
+        standard = self.model.await_args_list[0].args[1]
+        self.assertEqual(standard["target_chars"], 720)
+        self.assertNotIn("rhythm", standard)
+        self.c.author_preset = "live_blog"
+        bad = {**draft, "evidence": [{"source": 1, "passage": 98}]}
+        result, urls, *_ = await self.write([bad, draft, OK], [SOURCE])
+        self.assertEqual(
+            (result.status, result.text, urls), ("ok", draft["text"], [str(SOURCE.url)])
+        )
+        first, retry, review = [call.args[1] for call in self.model.await_args_list]
+        self.assertEqual(first["min_chars"], 12)
+        self.assertNotIn("target_chars", first)
+        self.assertNotIn("target_words", first)
+        self.assertIn("Живой блог", first["request"]["style"])
+        self.assertNotIn("Поставь один или два эмодзи", first["request"]["style"])
+        self.assertEqual(first["rhythm"], retry["rhythm"])
+        self.assertEqual(review["draft"]["evidence"][0]["quote"], QUOTE)
+        self.assertNotIn("rhythm", review)
+        self.assertEqual(review["author_preset"], "live_blog")
+
+    async def test_blog_fallback_uses_own_voice_memory_and_column_rules(self):
+        self.c.author_preset = "live_blog"
+        self.c.post_type = "разбор"
+        self.c.fallback = "мнение"
+        self.c.sample = "Пример владельца"
+        self.c.profanity = "без мата"
+        line = "я бы лучше взял выходной"
+        result, urls, *_ = await self.write([{"read_post": 32}, {"text": line}, OK])
+        self.assertEqual((result.status, result.text, urls), ("ok", line, []))
+        first, expanded, review = [call.args[1] for call in self.model.await_args_list]
+        self.assertEqual(first["request"]["post_type"], "мнение")
+        self.assertEqual(
+            first["rhythm"]["examples"], blog_rhythm("мнение", 900)["examples"]
+        )
+        self.assertEqual(first["genre"], review["genre"])
+        self.assertEqual(first["style_example"], self.c.sample)
+        self.assertEqual(first["profanity"], self.c.profanity)
+        self.assertEqual(expanded["full_post"]["text"], self.old.text)
+        self.assertEqual(expanded["rhythm"], first["rhythm"])
+        result, *_ = await self.write([{"text": "я бы взял 2 выходных"}] * 2)
+        self.assertEqual(result.status, "needs_review")
+        self.assertIn("цифры", result.reason)
+
+    async def test_blog_rejects_an_example_or_incomplete_line(self):
+        self.c.author_preset = "live_blog"
+        example = blog_rhythm("мнение", 900)["examples"][0]
+        for text in ("ну и ну", example.upper() + "!"):
+            result, *_ = await self.write([{"text": text}, {"text": TEXT}, OK])
+            self.assertEqual((result.status, result.text), ("ok", TEXT))
+            self.assertEqual(
+                [call.args[0] for call in self.model.await_args_list],
+                ["column", "column", "column_check"],
+            )
+
+    async def test_blog_shortening_preserves_the_preset_and_review(self):
+        self.c.author_preset = "live_blog"
+        self.c.post_type = "разбор"
+        line = "банк поменял условия кредитов"
+        result, *_ = await self.write(
+            [{**DRAFT, "text": "я" * 901}, {"text": line}, OK], [SOURCE]
+        )
+        self.assertEqual((result.status, result.text), ("ok", line))
+        _, short, review = self.model.await_args_list
+        self.assertEqual(short.args[1]["author_preset"], "live_blog")
+        self.assertEqual(review.args[1]["draft"]["evidence"], DRAFT["evidence"])
+
+    def test_blog_covers_all_genres_and_respects_the_cap(self):
+        for genre in TYPES:
+            with self.subTest(genre=genre):
+                rhythm = blog_rhythm(genre, 200)
+                self.assertLessEqual(rhythm["usually_under"], 200)
+                self.assertTrue(rhythm["examples"])
+        self.assertGreater(
+            blog_rhythm("разбор", 900)["usually_under"],
+            blog_rhythm("новость", 900)["usually_under"],
+        )
 
     async def test_memory(self):
         result, urls, _, _ = await self.write([{"read_post": 32}, {"text": TEXT}, OK])

@@ -9,14 +9,14 @@ from .llm import PROMPTS
 FILLERS = json.loads((PROMPTS / "cleanup.json").read_text(encoding="utf8"))
 
 
-def clean_copy(text):
+def clean_copy(text, *, minimum=40):
     body = re.sub(r"[ \t]+", " ", text.strip())
     body = re.sub(r" *\r?\n *", "\n", body)
     body = re.sub(r"\n{3,}", "\n\n", body)
     for prefix in FILLERS["intro"]:
         if body.startswith(prefix):
             rest = body[len(prefix) :]
-            if len(rest) >= 40:
+            if len(rest) >= minimum:
                 body = rest[:1].upper() + rest[1:] if re.match("[а-яё]", rest) else rest
             break
     for ending in FILLERS["closing"]:
@@ -25,7 +25,7 @@ def clean_copy(text):
             if (
                 rest.endswith((" ", "\n"))
                 and rest.rstrip().endswith((".", "!", "?", "…"))
-                and len(rest.rstrip()) >= 40
+                and len(rest.rstrip()) >= minimum
             ):
                 body = rest.rstrip()
             break
@@ -45,7 +45,11 @@ def expressions(phrases):
     ]
 
 
-def style_issue(text, phrases, history):
+def style_issue(text, phrases, history, *, examples=()):
+    if examples:
+        body = " " + " ".join(words(text)) + " "
+        if any(" " + " ".join(words(example)) + " " in body for example in examples):
+            return "В пост попал образец из сета. Напиши свою реплику по теме канала."
     # Quoted speech can legitimately contain a cliché. Do not edit it.
     tokens = words(re.sub(r'«[^«»]*»|"[^"\n]*"', " ", text))
     normalized = " " + " ".join(tokens) + " "

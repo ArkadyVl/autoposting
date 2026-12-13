@@ -21,6 +21,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from .contracts import Request
 from .memory import RATINGS, preferences, summarize
+from .presets import PRESETS, STANDARD
 from .schedule import (
     GENRES,
     ZoneError,
@@ -65,6 +66,7 @@ class Channel(Base):
     due: Mapped[int | None] = mapped_column(BigInteger, index=True)
     revision: Mapped[int] = mapped_column(default=1)
     voice: Mapped[str] = mapped_column(server_default="")
+    author_preset: Mapped[str] = mapped_column(server_default=STANDARD)
     notes: Mapped[str] = mapped_column(server_default="")
     profanity: Mapped[str] = mapped_column(server_default="по стилю")
     fallback: Mapped[str] = mapped_column(server_default="пропустить")
@@ -97,6 +99,7 @@ class Job(Base):
     username: Mapped[str] = mapped_column(server_default="")
 
     genre: Mapped[str] = mapped_column(server_default="")
+    author_preset: Mapped[str] = mapped_column(server_default=STANDARD)
     until: Mapped[int | None] = mapped_column(BigInteger)
     summary: Mapped[str] = mapped_column(server_default="")
     rating: Mapped[str] = mapped_column(server_default="")
@@ -123,12 +126,30 @@ def upgrade(conn):
     for table, names in (
         (
             Channel.__table__,
-            ("voice", "notes", "profanity", "fallback", "zone", "days", "windows"),
+            (
+                "voice",
+                "notes",
+                "profanity",
+                "fallback",
+                "zone",
+                "days",
+                "windows",
+                "author_preset",
+            ),
         ),
         (Panel.__table__, ("lease",)),
         (
             Job.__table__,
-            ("genre", "until", "summary", "rating", "comment", "original", "username"),
+            (
+                "genre",
+                "until",
+                "summary",
+                "rating",
+                "comment",
+                "original",
+                "username",
+                "author_preset",
+            ),
         ),
     ):
         existing = {col["name"] for col in schema.get_columns(table.name)}
@@ -158,6 +179,7 @@ TEXT_FIELDS = {
 OPTIONS = {
     "interval": (0, 1, 2, 3, 4, 6, 8, 12, 24, 48),
     "post_type": GENRES,
+    "author_preset": tuple(PRESETS),
     "profanity": ("по стилю", "без мата", "иногда", "крепко"),
     "fallback": ("пропустить", "мнение", "контраргумент"),
     "days": ("ежедневно", "будни", "выходные"),
@@ -434,6 +456,7 @@ class Store:
                     slot=slot,
                     revision=c.revision,
                     genre=choose_genre(mode, recent.all()),
+                    author_preset=c.author_preset,
                     until=until,
                 )
                 s.add(j)

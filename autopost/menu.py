@@ -9,6 +9,7 @@ from aiogram.utils.formatting import Text
 from .db import OPTIONS
 from .memory import RATINGS, Memory
 from .post import GENRE_ICON, other_sources, preview
+from .presets import BLOG_EXAMPLE, LIVE_BLOG, PRESETS, STANDARD
 from .schedule import ZoneError, zone
 
 LABELS = {
@@ -25,6 +26,7 @@ LABELS = {
     "personal": "🧠 Профиль ИИ",
     "auto": "🚀 Публикация",
     "voice": "🎭 Характер",
+    "author_preset": "🎛️ Готовые сеты",
     "notes": "📓 Из жизни",
     "profanity": "🌶 Лексика",
     "fallback": "💡 Если нет новостей",
@@ -73,6 +75,8 @@ def fields(cid, *names):
 
 
 def value_label(field, value):
+    if field == "author_preset":
+        return PRESETS[value]
     if field == "auto":
         return "Автоматически" if value else "С проверкой"
     if field == "personal":
@@ -142,6 +146,8 @@ async def channel(store, owner, cid):
     if c.due:
         tz, label = clock(c.zone)
         text += f"\nСледующий запуск {date(c.due, tz)} · {label}"
+    if c.author_preset != STANDARD:
+        text += f"\n🎛️ {PRESETS[c.author_preset]}"
     if active_id:
         text += "\nПока выпуск открыт, следующие запуски пропускаются."
         top = (f"{STATUS[status]}  #{active_id}", f"job:{active_id}")
@@ -163,11 +169,13 @@ def section(c, action):
     cid = c.id
     if action == "author":
         text = (
-            f"🎭 Автор  •  {c.title}\n\n👥 {c.audience}\n✍️ {c.style}\n🎭 {c.voice or 'Характер не задан'}\n"
+            f"🎭 Автор  •  {c.title}\n🎛️ Сет — {PRESETS[c.author_preset]}\n\n"
+            f"👥 {c.audience}\n✍️ {c.style}\n🎭 {c.voice or 'Характер не задан'}\n"
             f"🌶 Лексика — {c.profanity}\n📖 Пример — {'добавлен' if c.sample else 'нет'}\n"
             f"📓 Заметки — {'добавлены' if c.notes else 'нет'}"
         )
         rows = [
+            fields(cid, "author_preset"),
             fields(cid, "voice", "style"),
             fields(cid, "audience", "profanity"),
             fields(cid, "sample", "notes"),
@@ -220,6 +228,16 @@ def choices(c, field):
             else GENRE_ICON.get(v, LABELS[field].split()[0])
         )
         buttons.append((f"{icon} {value_label(field, v)}", f"set:{c.id}:{field}:{i}"))
+    if field == "author_preset":
+        text = (
+            f"🎛️ Готовые сеты  •  {c.title}\n\n"
+            "📝 Обычный — развёрнутый текст с эмодзи.\n\n"
+            "💬 Живой блог — разговор с читателем. К новости бывает достаточно одной реплики, "
+            "в разборе можно углубиться в детали. Эмодзи по ситуации.\n\n"
+            f"Пример из «Живого блога»\n{BLOG_EXAMPLE}\n\n"
+            "Сет действует на новые выпуски этого канала. Твои настройки автора сохранятся."
+        )
+        return text, keyboard(buttons, [("🔙 К автору", f"author:{c.id}")])
     notes = {
         "image": "Используй только изображения с разрешением. Подпись до 950 знаков. У колонок нет фото из статьи.",
         "auto": "Ручной запуск всегда создаёт черновик. Автопубликация действует только по расписанию.",
@@ -331,6 +349,8 @@ def job_screen(j, c):
     info = f"{STATUS[j.status]}  #{j.id}  •  {c.title}\n{date(j.changed, tz)} {timezone} · {j.tokens} токенов"
     if j.genre:
         info += "\n📚 " + j.genre.capitalize()
+    if j.author_preset == LIVE_BLOG:
+        info += " · " + PRESETS[j.author_preset]
     if j.rating:
         info += "\n💬 Твоя оценка — " + j.rating
     if j.reason:

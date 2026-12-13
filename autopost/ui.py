@@ -84,6 +84,11 @@ async def prompt(state, action, cid=0, **data):
 
 async def select_option(desk, state, uid, c, field, index, confirmed):
     value = OPTIONS[field][index]
+    if field == "author_preset":
+        if c.author_preset != value:
+            await desk.store.configure(uid, c.id, field, value)
+            c.author_preset = value
+        return menu.section(c, "author")
     if field == "image" and value == "photo":
         return await prompt(state, "photo", c.id)
     if field == "personal":

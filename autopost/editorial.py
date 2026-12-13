@@ -10,6 +10,7 @@ from .core import TYPES, ReplyError, link_issue, oversized, validation_field
 from .llm import PROMPTS
 from .memory import Memory
 from .passages import numbered_sources, resolve
+from .presets import BLOG_MIN_CHARS, LIVE_BLOG, blog_rhythm
 from .style import clean_copy, style_issue
 
 COLUMNS = {"мнение", "контраргумент"}
@@ -19,11 +20,22 @@ class Body(Contract):
     text: str = Field(min_length=40)
 
 
-STAGES = {
-    "column": ("Автор колонки", Body),
-    "column_check": ("Редактор колонки", Review),
-    "write": ("Автор", Draft),
-    "check": ("Редактор", Review),
+class BlogBody(Body):
+    text: str = Field(min_length=BLOG_MIN_CHARS)
+
+
+class BlogDraft(Draft):
+    """Same sourced draft contract, with a shorter Telegram body."""
+
+    text: str = Field(min_length=BLOG_MIN_CHARS)
+
+
+WRITING = {"write", "column"}
+STAGE_NAMES = {
+    "column": "Автор колонки",
+    "column_check": "Редактор колонки",
+    "write": "Автор",
+    "check": "Редактор",
 }
 
 
@@ -48,8 +60,13 @@ class Editor:
         self.revision = None
         self.previous = ""
         self.to_shorten = None
+        self.blog = c.author_preset == LIVE_BLOG
+        self.body = BlogBody if self.blog else Body
+        self.draft = BlogDraft if self.blog else Draft
+        self.minimum = BLOG_MIN_CHARS if self.blog else 40
         self.criteria = (PROMPTS / "rubric.md").read_text(encoding="utf8")
         self.context = {
+            "author_preset": c.author_preset,
             "voice": c.voice,
             "author_notes": c.notes,
             "profanity": c.profanity,
@@ -63,7 +80,7 @@ class Editor:
         self.revision = {"previous": self.previous[:4000], "issues": issue[:500]}
 
     async def __call__(self, stage, data):
-        writing = STAGES[stage][1] is not Review
+        writing = stage in WRITING
         if writing and self.to_shorten is not None:
             return await self._shorten(data["request"])
         # Full history stays local for duplicate detection in core.generate.
@@ -74,17 +91,29 @@ class Editor:
             "memory": self.memory.index,
             "full_post": self.memory.opened,
         }
+        request = data["request"]
+        rhythm = {}
+        if self.blog:
+            rhythm = blog_rhythm(request["post_type"], request["max_chars"])
+            payload["genre"] = rhythm.pop("genre", data["genre"])
         if writing:
             self.previous = ""
-            payload["target_chars"] = data["request"]["max_chars"] * 4 // 5
-            payload["target_words"] = payload["target_chars"] // 7
+            payload["min_chars"] = self.minimum
+            if self.blog:
+                payload["rhythm"] = rhythm
+            else:
+                payload["target_chars"] = request["max_chars"] * 4 // 5
+                payload["target_words"] = payload["target_chars"] // 7
             payload["revision"] = self.revision
             if stage == "write":
                 payload["sources"] = numbered_sources(data["sources"])
         else:
             payload["criteria"] = self.criteria
             issue = style_issue(
-                data["draft"]["text"], self.context["avoid"], self.memory.posts.values()
+                data["draft"]["text"],
+                self.context["avoid"],
+                self.memory.posts.values(),
+                examples=rhythm.get("examples", ()),
             )
             if issue:
                 return Review(approved=False, reason=issue)
@@ -112,6 +141,8 @@ class Editor:
                 "text": candidate.text,
                 "language": request["language"],
                 "genre": request["post_type"],
+                "author_preset": self.context["author_preset"],
+                "min_chars": self.minimum,
                 "target_chars": target,
                 "target_words": target // 7,
                 "max_chars": request["max_chars"],
@@ -120,19 +151,19 @@ class Editor:
             },
         )
         try:
-            body = Body.model_validate(answer)
-            text = clean_copy(body.text)
+            body = self.body.model_validate(answer)
+            text = clean_copy(body.text, minimum=self.minimum)
             if candidate.evidence:
-                return Draft(text=text, evidence=candidate.evidence)
-            return Body(text=text)
+                return self.draft(text=text, evidence=candidate.evidence)
+            return self.body(text=text)
         except ValidationError as err:
             raise ReplyError(
                 "Сокращение — " + format_issue(err.errors(include_input=False)[0])
             ) from None
 
     async def _reply(self, stage, payload):
-        name, schema = STAGES[stage]
-        writing = schema is not Review
+        name = STAGE_NAMES[stage]
+        writing = stage in WRITING
         answer = await self.model(stage, payload)
         if writing and isinstance(answer, dict) and set(answer) == {"read_post"}:
             try:
@@ -145,12 +176,12 @@ class Editor:
         if writing and answer == {"skip": True}:
             return answer
         if writing and isinstance(answer, dict) and isinstance(answer.get("text"), str):
-            self.previous = clean_copy(answer["text"])
+            self.previous = clean_copy(answer["text"], minimum=self.minimum)
             answer = {**answer, "text": self.previous}
         try:
-            if schema is Draft:
-                return Draft.from_reply(resolve(answer, payload["sources"]))
-            return schema.model_validate(answer)
+            if stage == "write":
+                return self.draft.from_reply(resolve(answer, payload["sources"]))
+            return (self.body if writing else Review).model_validate(answer)
         except ValidationError as err:
             issue = format_issue(err.errors(include_input=False)[0])
             raise ReplyError(f"{name} — {issue}. Верни JSON строго по схеме.") from None

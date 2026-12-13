@@ -16,6 +16,7 @@ from autopost.db import Notice, Store
 from autopost.desk import Desk
 from autopost.llm import Gateway
 from autopost.newsroom import Newsroom, gateway, parse_page
+from autopost.post import preview
 
 
 class DeskTest(unittest.IsolatedAsyncioTestCase):
@@ -174,6 +175,23 @@ class DeskTest(unittest.IsolatedAsyncioTestCase):
             ["https://t.me/testchannel/12"],
         )
 
+    async def test_blog_photo_keeps_preset_across_switch_and_edit(self):
+        await self.set_field("author_preset", "live_blog")
+        await self.set_field("photo", "file")
+        job = await self.manual()
+        self.assertEqual(job.author_preset, "live_blog")
+        await self.set_field("author_preset", "standard")
+        job, channel = await self.store.job(1, job.id)
+        suffix = "\n\nПодписаться | Поделиться | Источник"
+        self.assertEqual(preview(job, channel).render()[0], job.text + suffix)
+        body = "я" * (1024 - len(suffix))
+        edited = await self.app.change(1, job.id, job.version, "edit", body)
+        self.bot.send_photo.return_value = Obj(message_id=16)
+        await self.app.publish(1, edited.id, edited.version)
+        for fn in (self.bot.send_photo, self.bot.edit_message_caption):
+            self.assertEqual(fn.await_args.kwargs["caption"], body + suffix)
+        self.assertEqual((await self.manual()).author_preset, "standard")
+
     async def test_share_failure_keeps_confirmed_delivery(self):
         j = await self.manual()
         self.bot.edit_message_text.side_effect = TimeoutError()
@@ -239,6 +257,40 @@ class DeskTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((await self.manual()).status, "skipped")
         self.assertEqual((await self.manual()).status, "skipped")
+
+    async def test_scheduled_blog_no_extra_generation_or_forced_emoji(self):
+        await self.set_field("author_preset", "live_blog")
+        await self.scheduled()
+        line = "обсерваторию снова открыли"
+        source = Source(
+            title="Космос",
+            summary="Обсерватория возобновила работу.",
+            url="https://example.org/a",
+            published=datetime.now(UTC),
+        )
+        model = AsyncMock(
+            side_effect=[
+                {"text": line, "evidence": [{"source": 1, "passage": 1}]},
+                {"approved": True, "reason": "Проверено."},
+            ]
+        )
+        model.tokens = 100
+        self.app.news = Newsroom(None)
+        with (
+            patch("autopost.newsroom.gateway", return_value=model),
+            patch("autopost.newsroom.search", return_value=[source]),
+        ):
+            job, _ = await self.app.work()
+        self.assertEqual((job.status, job.author_preset), ("posted", "live_blog"))
+        self.assertEqual(
+            [call.args[0] for call in model.await_args_list], ["write", "check"]
+        )
+        for fn in (self.bot.send_message, self.bot.edit_message_text):
+            sent = fn.await_args.kwargs
+            self.assertEqual(
+                sent["text"], line + "\n\nПодписаться | Поделиться | Источник"
+            )
+            self.assertEqual(sent["entities"][-1].url, str(source.url))
 
     async def test_scheduled_shortening_with_numbered_evidence(self):
         await self.set_field("max_chars", 500)

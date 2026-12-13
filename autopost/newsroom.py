@@ -17,6 +17,7 @@ from .db import Notice
 from .editorial import COLUMNS, Editor
 from .feeds import search
 from .llm import PROMPTS, Gateway
+from .presets import author_style
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +111,7 @@ class Newsroom:
             post_type=c.post_type,
             audience=c.audience,
             language=c.language,
-            style=c.style + "\n" + (PROMPTS / "telegram.md").read_text(encoding="utf8"),
+            style=author_style(c.author_preset, c.style),
             hours=c.hours,
             max_chars=min(c.max_chars, 950) if c.image != "none" else c.max_chars,
             history=[j.text for j in history[:10]],

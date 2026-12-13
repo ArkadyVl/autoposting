@@ -6,6 +6,8 @@ from urllib.parse import urlencode, urlsplit
 
 from aiogram.utils.formatting import Text, TextLink, as_list
 
+from .presets import LIVE_BLOG, STANDARD
+
 GENRE_ICON = {
     "новость": "📰",
     "юмор": "😂",
@@ -68,17 +70,23 @@ def footer(chat, username, urls, message_id=None):
     return as_list(*parts, sep=" | ")
 
 
-def render_post(text, genre, urls, chat, username, message_id=None):
+def render_post(text, genre, urls, chat, username, message_id=None, *, preset=STANDARD):
     if not text.strip():
         return Text()
-    if not EMOJI.search(text):
+    if preset != LIVE_BLOG and not EMOJI.search(text):
         text = f"{GENRE_ICON.get(genre, '📝')} {text}"
     return Text(text, "\n\n", footer(chat, username, urls, message_id))
 
 
-def preview(job, channel):
+def preview(job, channel, *, text=None, username=None):
     return render_post(
-        job.text, job.genre, job.urls, channel.chat, job.username, job.message_id
+        job.text if text is None else text,
+        job.genre,
+        job.urls,
+        channel.chat,
+        job.username if username is None else username,
+        job.message_id,
+        preset=job.author_preset,
     )
 
 

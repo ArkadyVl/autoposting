@@ -73,7 +73,9 @@ class Desk:
             status = "draft" if result.status == "ok" else "review"
             reason = result.reason[:500]
             photo = ""
-            post = render_post(result.text, genre, urls, c.chat, username)
+            post = render_post(
+                result.text, genre, urls, c.chat, username, preset=job.author_preset
+            )
             if c.image != "none":
                 try:
                     if len(post) > 1024:
@@ -154,7 +156,7 @@ class Desk:
             return await self.store.transition(j, "rejected")
         suffix, _ = footer(c.chat, j.username, j.urls).render()
         text = text.strip().removesuffix("\n\n" + suffix).strip()
-        post = render_post(text, j.genre, j.urls, c.chat, j.username)
+        post = preview(j, c, text=text)
         if (
             action == "edit"
             and text
@@ -179,7 +181,7 @@ class Desk:
         await self.rights(owner, c.chat)
         # A manual draft can outlive a channel rename or privacy change.
         username = j.username if auto else await self.username(c.chat)
-        post = render_post(j.text, j.genre, j.urls, c.chat, username)
+        post = preview(j, c, username=username)
         if not 0 < len(post) <= (1024 if j.photo else 4096):
             raise Notice("Сократи текст перед публикацией. Оставь место для сноски.")
         sending = await self.store.transition(

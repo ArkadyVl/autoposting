@@ -183,6 +183,48 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         screen = await self.feed(callback=f"new:{self.cid}")
         self.assertIn("В очереди", screen.reply_markup.inline_keyboard[0][0].text)
 
+    async def test_author_preset_is_reversible_and_channel_scoped(self):
+        other = await self.store.connect(100, -1002222222222, "Другой канал")
+        settings = {
+            "voice": "скептик",
+            "style": "спокойно",
+            "sample": "Пример моей интонации",
+            "notes": "Мои заметки",
+            "profanity": "без мата",
+            "post_type": "разбор",
+        }
+        for field, value in settings.items():
+            await self.store.configure(100, self.cid, field, value)
+        await self.feed("/start")
+        author = await self.feed(callback=f"author:{self.cid}")
+        self.assertIn("Сет — Обычный", author.text)
+        button = author.reply_markup.inline_keyboard[0][0]
+        self.assertIn("Готовые сеты", button.text)
+        screen = await self.feed(callback=button.callback_data)
+        choices, back = screen.reply_markup.inline_keyboard
+        self.assertIn("✅ Обычный", choices[0].text)
+        self.assertIn("Живой блог", choices[1].text)
+        self.assertEqual(back[0].callback_data, f"author:{self.cid}")
+        screen = await self.feed(callback=choices[1].callback_data)
+        self.assertIsInstance(screen, EditMessageText)
+        self.assertIn("Сет — Живой блог", screen.text)
+        current = await self.store.channel(100, self.cid)
+        self.assertEqual(current.author_preset, "live_blog")
+        self.assertEqual(
+            (await self.store.channel(100, other.id)).author_preset, "standard"
+        )
+        screen = await self.feed(callback=button.callback_data)
+        self.assertIn("✅ Живой блог", screen.reply_markup.inline_keyboard[0][1].text)
+        await self.feed(callback=choices[1].callback_data)
+        self.assertEqual(
+            (await self.store.channel(100, self.cid)).revision, current.revision
+        )
+        screen = await self.feed(callback=choices[0].callback_data)
+        self.assertIn("Сет — Обычный", screen.text)
+        current = await self.store.channel(100, self.cid)
+        self.assertEqual(current.author_preset, "standard")
+        self.assertEqual({key: getattr(current, key) for key in settings}, settings)
+
     async def test_editor_retry(self):
         await self.store.configure(100, self.cid, "topic", "Физика")
         c = await self.store.channel(100, self.cid)
