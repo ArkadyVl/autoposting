@@ -41,6 +41,49 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.sources[result.evidence[0].source - 1], SOURCE)
 
+    async def test_analysis_ignores_metadata_without_using_it_as_content(self):
+        draft = {**DRAFT, "title": "Служебное поле", "skip": False}
+        result = await self.run_case(
+            Request(topic="космос", post_type="разбор"), draft=draft
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.text, DRAFT["text"])
+        self.assertEqual(result.evidence[0].model_dump(), DRAFT["evidence"][0])
+
+    async def test_metadata_cannot_override_validation_or_control_signals(self):
+        for conflict in (
+            {"skip": True},
+            {"read_post": 10},
+            {"approved": False},
+            {"refusal": "test"},
+            {"status": "error"},
+            {"error": "test"},
+            {"evidence": [{"source": "1", "quote": QUOTE, "url": "test"}]},
+            {"evidence": [{"source": 1, "summary": QUOTE}]},
+            {"text": "Коротко"},
+        ):
+            with self.subTest(conflict=conflict):
+                result = await self.run_case(
+                    draft={**DRAFT, "title": "test", **conflict}
+                )
+                self.assertEqual(result.status, "error")
+                self.assertFalse(result.text)
+        result = await self.run_case(
+            draft={
+                **DRAFT,
+                "title": "test",
+                "evidence": [
+                    {
+                        "source": 1,
+                        "quote": "Такого в статье не было",
+                        "url": str(SOURCE.url),
+                    }
+                ],
+            }
+        )
+        self.assertEqual(result.status, "needs_review")
+        self.assertFalse(result.text)
+
     async def test_bad_evidence(self):
         for evidence in [
             {"source": 2, "quote": QUOTE},

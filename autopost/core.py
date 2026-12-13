@@ -75,7 +75,7 @@ async def generate(req: Request, client, model, *, finder=search, now=None) -> R
             raw = await model("write", context)
             if raw == {"skip": True}:
                 return Result(status="no_content", reason="Автор пропустил тему")
-            draft = Draft.model_validate(raw)
+            draft = Draft.from_reply(raw)
             text = draft.text
             if issue := text_issue(text, req.max_chars):
                 return Result(status="needs_review", reason=issue)

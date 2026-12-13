@@ -152,6 +152,38 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
         check = self.model.await_args_list[1].args[1]
         self.assertEqual(check["draft"]["evidence"][0]["quote"], original)
 
+    async def test_analysis_drops_extra_fields_before_review_without_a_retry(self):
+        self.c.post_type = "разбор"
+        answer = {
+            **DRAFT,
+            "title": "Служебный заголовок",
+            "metadata": {"secret": "private"},
+            "evidence": [{**DRAFT["evidence"][0], "url": "https://untrusted.invalid/"}],
+        }
+        result, urls, *_ = await self.write([answer, OK], [SOURCE])
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(urls, [str(SOURCE.url)])
+        self.assertEqual(result.text, DRAFT["text"])
+        calls = self.model.await_args_list
+        self.assertEqual([call.args[0] for call in calls], ["write", "check"])
+        self.assertEqual(calls[1].args[1]["draft"], DRAFT)
+        self.assertNotIn("private", str(calls[1].args[1]))
+        self.assertNotIn("untrusted.invalid", str(result))
+
+    async def test_metadata_does_not_spend_the_correction_on_a_bad_quote(self):
+        self.c.post_type = "разбор"
+        bad = {
+            **DRAFT,
+            "title": "test",
+            "evidence": [{"source": 1, "quote": "Банк закрыл все отделения."}],
+        }
+        result, *_ = await self.write([bad, {**DRAFT, "title": "test"}, OK], [SOURCE])
+        self.assertEqual(result.status, "ok")
+        calls = self.model.await_args_list
+        self.assertEqual([call.args[0] for call in calls], ["write", "write", "check"])
+        self.assertIn("Цитата №1", calls[1].args[1]["revision"]["issues"])
+        self.assertEqual(calls[2].args[1]["draft"], DRAFT)
+
     async def test_column_writer_and_reviewer_have_separate_instructions(self):
         result, *_ = await self.write(
             [{"text": TEXT, "reason": "лишнее"}, {"text": TEXT}, OK]

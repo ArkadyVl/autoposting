@@ -27,6 +27,8 @@ STAGES = {
 
 def format_issue(error):
     field = validation_field(error)
+    if error["type"] == "extra_forbidden" and field == "?":
+        return "в ответе есть лишнее поле"
     return {
         "extra_forbidden": f"лишнее поле {field}",
         "missing": f"нет поля {field}",
@@ -106,6 +108,8 @@ class Editor:
         if writing and isinstance(answer, dict) and isinstance(answer.get("text"), str):
             self.previous = answer["text"]
         try:
+            if schema is Draft:
+                return Draft.from_reply(answer)
             return schema.model_validate(answer)
         except ValidationError as err:
             issue = format_issue(err.errors(include_input=False)[0])
