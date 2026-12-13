@@ -6,7 +6,8 @@ import logging
 from aiogram.enums import ChatMemberStatus, ChatType
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from .db import Notice
+from .db import Notice, now
+from .editorial import COLUMNS
 
 logger = logging.getLogger(__name__)
 
@@ -61,15 +62,26 @@ class Desk:
                 raise Notice(
                     "Настройки изменились до начала работы. Создай выпуск заново."
                 )
+            if job.until and job.until <= now():
+                return await self.store.transition(
+                    job, "skipped", reason="Окно уже завершилось."
+                ), c
             await self.rights(c.owner, c.chat)
+            c.post_type = job.genre or c.post_type
+            preferences = await self.store.feedback(c.owner, c.id)
             history = await self.store.history(c.id, posted=True)
             async with asyncio.timeout(300):
-                result, urls, tokens, article_photo = await self.news.write(c, history)
+                result, urls, tokens, article_photo = await self.news.write(
+                    c, history, preferences
+                )
             if not result.text:
                 status = "failed" if result.status == "error" else "skipped"
                 return await self.store.transition(
                     job, status, reason=result.reason[:500], tokens=tokens
                 ), c
+            genre = c.post_type
+            if not urls and genre not in COLUMNS and c.fallback in COLUMNS:
+                genre = c.fallback
             status = "draft" if result.status == "ok" else "review"
             reason = result.reason[:500]
             photo = ""
@@ -104,6 +116,7 @@ class Desk:
                 job,
                 status,
                 text=result.text,
+                genre=genre,
                 urls=urls,
                 reason=reason,
                 tokens=tokens,
@@ -154,6 +167,7 @@ class Desk:
             return await self.store.transition(
                 j,
                 "review",
+                original=j.original or j.text,
                 text=text.strip(),
                 reason="Ручная правка. Проверь текст и источники.",
             )

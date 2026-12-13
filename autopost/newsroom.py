@@ -10,14 +10,24 @@ from aiogram.types import BufferedInputFile
 from bs4 import BeautifulSoup
 from pydantic import SecretStr
 
-from .contracts import Request
+from .contracts import Request, Result
 from .core import generate
 from .db import Notice
+from .editorial import COLUMNS, Editor
 from .feeds import search
 from .llm import PROMPTS, Gateway
 
 SITES = {
     "habr.com",
+    "www.rbc.ru",
+    "www.finam.ru",
+    "www.cbr.ru",
+    "www.mk.ru",
+    "www.theguardian.com",
+    "www.vedomosti.ru",
+    "3dnews.ru",
+    "nplus1.ru",
+    "www.sciencedaily.com",
     "lenta.ru",
     "www.bbc.com",
     "www.bbc.co.uk",
@@ -87,7 +97,7 @@ class Newsroom:
     def __init__(self, client):
         self.client = client
 
-    async def write(self, c, history):
+    async def write(self, c, history, preferences=None):
         try:
             model = gateway(self.client, c)
         except RuntimeError as err:
@@ -100,39 +110,61 @@ class Newsroom:
             style=c.style + "\n" + (PROMPTS / "telegram.md").read_text(encoding="utf8"),
             hours=c.hours,
             max_chars=min(c.max_chars, 950) if c.image != "none" else c.max_chars,
-            history=[j.text for j in history],
+            history=[j.text for j in history[:10]],
             used_urls=[u for j in history for u in j.urls],
         )
         photos = {}
+        diagnostics = {}
+        sources = None
 
         async def finder(client, request, now):
-            items = await search(client, request, now)
-            rows = await asyncio.gather(*(read_article(client, s) for s in items[:3]))
-            photos.update({str(s.url): photo for s, photo in rows})
-            return [s for s, _ in rows] + items[3:]
+            nonlocal sources
+            if sources is None:
+                items = await search(client, request, now, diagnostics)
+                rows = await asyncio.gather(
+                    *(read_article(client, s) for s in items[:3])
+                )
+                photos.update({str(s.url): photo for s, photo in rows})
+                sources = [s for s, _ in rows] + items[3:]
+            return sources
 
-        feedback = None
+        editor = Editor(model, c, history, preferences)
 
-        async def editor(stage, data):
-            if stage == "write":
-                data = {**data, "style_example": c.sample, "revision": feedback}
-            else:
-                data = {
-                    **data,
-                    "criteria": (PROMPTS / "rubric.md").read_text(encoding="utf8"),
-                }
-            return await model(stage, data)
+        async def run(request):
+            if request.post_type not in COLUMNS:
+                return await generate(request, self.client, editor, finder=finder)
+            try:
+                async with asyncio.timeout(120):
+                    return await editor.column(request)
+            except RuntimeError as err:
+                return Result(status="error", reason=str(err))
+            except (TimeoutError, httpx.HTTPError):
+                return Result(
+                    status="error", reason="Колонка — ошибка подключения к модели"
+                )
+            except (ValueError, TypeError, KeyError):
+                return Result(status="error", reason="Колонка — неверный формат ответа")
 
-        result = await generate(req, self.client, editor, finder=finder)
+        result = await run(req)
+        fallback_reason = ""
+        if result.status == "no_content" and req.post_type not in COLUMNS:
+            if diagnostics:
+                result.reason += (
+                    f". Лент с данными {diagnostics['feeds']}/{diagnostics['total']}, "
+                    f"свежих материалов {diagnostics['fresh']}, подходящих новых {diagnostics['matched']}, "
+                    f"уже использовано {diagnostics['used']}."
+                )
+            if c.fallback in COLUMNS:
+                fallback_reason = result.reason
+                req = req.model_copy(update={"post_type": c.fallback})
+                result = await run(req)
         if result.status == "needs_review" and result.text:
-            feedback = {"previous": result.text, "issues": result.reason[:500]}
-
-            async def same_sources(*args):
-                return result.sources
-
-            revised = await generate(req, self.client, editor, finder=same_sources)
+            editor.revision = {"previous": result.text, "issues": result.reason[:500]}
+            revised = await run(req)
             if revised.status == "ok" or revised.text:
                 result = revised
+        if fallback_reason:
+            result.reason = f"Резервная колонка. {fallback_reason} {result.reason}"
         urls = list(
             dict.fromkeys(
                 str(result.sources[e.source - 1].url) for e in result.evidence

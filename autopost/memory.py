@@ -26,13 +26,17 @@ def summarize(text):
 
     def score(line):
         return (
-            bool(re.search(r"\d|считаю|по-моему|думаю|предпочитаю", line, re.IGNORECASE)),
+            bool(
+                re.search(r"\d|считаю|по-моему|думаю|предпочитаю", line, re.IGNORECASE)
+            ),
             min(len(line), 100),
         )
 
     lead = sentences[0]
     detail = max(sentences[1:], key=score, default=lead[-65:])
-    return lead[:105] + " … " + detail[:75]
+    point = re.search(r"считаю|по-моему|думаю|предпочитаю|\d", detail, re.IGNORECASE)
+    start = max(0, point.start() - 15) if point else 0
+    return lead[:105] + " … " + detail[start : start + 75]
 
 
 class Memory:
