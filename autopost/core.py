@@ -14,6 +14,46 @@ from .llm import PROMPTS
 TYPES = json.loads((PROMPTS / "types.json").read_text(encoding="utf8"))
 
 
+class ReplyError(RuntimeError):
+    """A model answer failed validation at a known stage."""
+
+
+def validation_field(error):
+    # Never echo arbitrary model-controlled keys or values in diagnostics.
+    known = {"text", "evidence", "source", "quote", "approved", "reason"}
+    return (
+        ".".join(
+            str(k) if isinstance(k, int) or k in known else "?" for k in error["loc"]
+        )
+        or "ответ"
+    )
+
+
+def text_issue(text, limit):
+    issues = []
+    if len(text) > limit:
+        issues.append(
+            f"Текст слишком длинный. Сократи с {len(text)} до {limit} знаков."
+        )
+    if re.search(r"https?://|t\.me/|www\.", text, re.IGNORECASE):
+        issues.append("Ссылка в тексте. Убери все ссылки из поста.")
+    return " ".join(issues)
+
+
+def original_quote(quote, source):
+    # RSS and scraped paragraphs can differ in whitespace. Store and review
+    # the actual source substring. Never change words or the source number.
+    for field in ("title", "summary"):
+        if quote in source[field]:
+            return quote
+    pattern = r"\s+".join(map(re.escape, quote.split()))
+    for field in ("title", "summary"):
+        match = re.search(pattern, source[field])
+        if match and 15 <= len(match[0]) <= 400:
+            return match[0]
+    return None
+
+
 async def generate(req: Request, client, model, *, finder=search, now=None) -> Result:
     stage = "RSS"
     now = now or datetime.now(UTC)
@@ -37,28 +77,33 @@ async def generate(req: Request, client, model, *, finder=search, now=None) -> R
                 return Result(status="no_content", reason="Автор пропустил тему")
             draft = Draft.model_validate(raw)
             text = draft.text
-            if len(text) > req.max_chars or re.search(
-                r"https?://|t\.me/|www\.", text, re.IGNORECASE
-            ):
-                return Result(
-                    status="needs_review", reason="Лимит длины или посторонняя ссылка"
-                )
+            if issue := text_issue(text, req.max_chars):
+                return Result(status="needs_review", reason=issue)
             if any(
                 SequenceMatcher(None, text.casefold(), p.casefold()).ratio() > 0.85
                 for p in req.history
             ):
                 return Result(status="no_content", reason="Повтор публикации")
             cited = {}
-            for e in draft.evidence:
+            for number, e in enumerate(draft.evidence, 1):
                 s = sources.get(e.source)
-                if not s or not any(e.quote in s[k] for k in ("title", "summary")):
+                if not s:
                     return Result(
-                        status="needs_review", reason="Источник или выдержка не найдены"
+                        status="needs_review",
+                        reason=f"Нет источника №{e.source}. Для цитаты №{number} выбери материал из списка 1–{len(items)}.",
                     )
+                quote = original_quote(e.quote, s)
+                if not quote:
+                    return Result(
+                        status="needs_review",
+                        reason=f"Цитата №{number} не найдена в источнике №{e.source}. Скопируй дословно фрагмент title или summary либо убери неподтверждённое утверждение.",
+                    )
+                e.quote = quote
                 cited[e.source] = s
             if req.post_type == "дайджест" and len(cited) < 2:
                 return Result(
-                    status="needs_review", reason="Для дайджеста мало источников"
+                    status="needs_review",
+                    reason="Для дайджеста нужны цитаты минимум из двух разных источников.",
                 )
             stage = "Редактор"
             verdict = Review.model_validate(
@@ -75,15 +120,10 @@ async def generate(req: Request, client, model, *, finder=search, now=None) -> R
             )
     except ValidationError as err:
         error = err.errors(include_input=False)[0]
-        known = {"text", "evidence", "source", "quote", "approved", "reason"}
-        path = (
-            ".".join(
-                str(k) if isinstance(k, int) or k in known else "?"
-                for k in error["loc"]
-            )
-            or "ответ"
-        )
+        path = validation_field(error)
         return Result(status="error", reason=f"{stage} — {path} ({error['type']})")
+    except ReplyError as err:
+        return Result(status="error", reason=str(err))
     except RuntimeError as err:
         return Result(status="error", reason=f"{stage} — {err}")
     except (TimeoutError, httpx.HTTPError):

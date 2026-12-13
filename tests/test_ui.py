@@ -132,6 +132,34 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake.await_args_list[2].args[1]["revision"]["issues"], "Штамп")
         search.assert_awaited_once()
 
+    async def test_history_explains_prior_rejections(self):
+        await self.store.configure(100, self.cid, "topic", "Экономика")
+        for status, reason in [
+            ("skipped", "Источник или выдержка не найдены"),
+            ("failed", "Колонка — неверный формат ответа"),
+            ("skipped", "Лимит длины или посторонняя ссылка"),
+            ("failed", "Текст слишком длинный. Сократи с 971 до 950 знаков."),
+        ]:
+            await self.store.enqueue(100, self.cid)
+            queued, _ = await self.store.claim({100})
+            await self.store.transition(queued, status, reason=reason)
+        history = await self.feed(callback=f"history:{self.cid}")
+        buttons = [row[0] for row in history.reply_markup.inline_keyboard[1:-1]]
+        for button, label in zip(
+            buttons,
+            [
+                "Превышена длина",
+                "Длина или ссылка",
+                "Формат колонки",
+                "Источник или цитата",
+            ],
+            strict=True,
+        ):
+            self.assertIn(label, button.text)
+        details = await self.feed(callback=buttons[0].callback_data)
+        self.assertIn("971", details.text)
+        self.assertIn("950", details.text)
+
     async def test_publish_from_inline_button(self):
         await self.store.configure(100, self.cid, "topic", "Физика")
         await self.store.enqueue(100, self.cid)

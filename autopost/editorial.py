@@ -3,10 +3,10 @@
 import re
 from difflib import SequenceMatcher
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
-from .contracts import Contract, Result, Review
-from .core import TYPES
+from .contracts import Contract, Draft, Result, Review
+from .core import TYPES, ReplyError, text_issue, validation_field
 from .llm import PROMPTS
 from .memory import Memory, avoid_phrases
 
@@ -17,11 +17,33 @@ class Column(Contract):
     text: str = Field(min_length=40)
 
 
+STAGES = {
+    "column": ("Автор колонки", Column),
+    "column_check": ("Редактор колонки", Review),
+    "write": ("Автор", Draft),
+    "check": ("Редактор", Review),
+}
+
+
+def format_issue(error):
+    field = validation_field(error)
+    return {
+        "extra_forbidden": f"лишнее поле {field}",
+        "missing": f"нет поля {field}",
+        "string_too_short": f"слишком короткое поле {field}",
+        "string_too_long": f"слишком длинное поле {field}",
+        "bool_type": f"поле {field} должно быть true или false без кавычек",
+        "int_type": f"поле {field} должно быть целым числом без кавычек",
+    }.get(error["type"], f"проверь поле {field} ({error['type']})")
+
+
 class Editor:
     def __init__(self, model, c, history, preferences):
         self.model = model
         self.memory = Memory(history)
         self.revision = None
+        self.previous = ""
+        self.criteria = (PROMPTS / "rubric.md").read_text(encoding="utf8")
         self.context = {
             "voice": c.voice,
             "author_notes": c.notes,
@@ -29,11 +51,13 @@ class Editor:
             "avoid": (PROMPTS / "avoid.txt").read_text(encoding="utf8").splitlines(),
             "preferences": preferences or {},
             "style_example": c.sample,
-            "criteria": (PROMPTS / "rubric.md").read_text(encoding="utf8"),
         }
 
+    def revise(self, issue):
+        self.revision = {"previous": self.previous[:4000], "issues": issue[:500]}
+
     async def __call__(self, stage, data):
-        writing = stage in ("write", "column")
+        writing = STAGES[stage][1] is not Review
         # Full history stays local for duplicate detection in core.generate.
         payload = {
             **data,
@@ -43,43 +67,73 @@ class Editor:
             "full_post": self.memory.opened,
         }
         if writing:
+            self.previous = ""
+            payload["target_chars"] = data["request"]["max_chars"] * 4 // 5
             payload["revision"] = self.revision
         else:
+            payload["criteria"] = self.criteria
             phrase = avoid_phrases(data["draft"]["text"], self.context["avoid"])
             if phrase:
-                return {"approved": False, "reason": f"Перепиши без штампа «{phrase}»."}
+                return Review(approved=False, reason=f"Перепиши без штампа «{phrase}».")
+        try:
+            return await self._reply(stage, payload)
+        except ReplyError as err:
+            if self.revision is not None:
+                raise
+            # A malformed verdict needs a new verdict on the same draft,
+            # not a new article. Share one correction with content revisions.
+            self.revise(str(err))
+            retry = self.revision if writing else {"issues": str(err)}
+            return await self._reply(
+                stage,
+                {**payload, "full_post": self.memory.opened, "revision": retry},
+            )
+
+    async def _reply(self, stage, payload):
+        name, schema = STAGES[stage]
+        writing = schema is not Review
         answer = await self.model(stage, payload)
         if writing and isinstance(answer, dict) and set(answer) == {"read_post"}:
-            payload = {**payload, "full_post": self.memory.read(answer["read_post"])}
-            answer = await self.model(stage, payload)
-        return answer
+            try:
+                opened = self.memory.read(answer["read_post"])
+            except ValueError:
+                raise ReplyError(
+                    f"{name} — недоступный или повторный read_post. Напиши текст без нового запроса."
+                ) from None
+            answer = await self.model(stage, {**payload, "full_post": opened})
+        if writing and answer == {"skip": True}:
+            return answer
+        if writing and isinstance(answer, dict) and isinstance(answer.get("text"), str):
+            self.previous = answer["text"]
+        try:
+            return schema.model_validate(answer)
+        except ValidationError as err:
+            issue = format_issue(err.errors(include_input=False)[0])
+            raise ReplyError(f"{name} — {issue}. Верни JSON строго по схеме.") from None
 
     async def column(self, req):
         context = {
             "request": req.model_dump(exclude={"used_urls", "history"}),
             "genre": TYPES[req.post_type],
         }
-        raw = await self("column", context)
-        if raw == {"skip": True}:
+        draft = await self("column", context)
+        if draft == {"skip": True}:
             return Result(status="no_content", reason="Нет новой мысли для колонки")
-        draft = Column.model_validate(raw)
         text = draft.text
-        if len(text) > req.max_chars or re.search(
-            r"https?://|t\.me/|www\.|\d", text, re.IGNORECASE
-        ):
+        if issue := text_issue(text, req.max_chars):
+            return Result(status="needs_review", reason=issue)
+        if re.search(r"\d", text):
             return Result(
                 status="needs_review",
-                reason="В колонке есть цифры, ссылка или превышен лимит",
-                text=text[:3000],
+                reason="В колонке есть цифры. Убери неподтверждённые данные.",
+                text=text,
             )
         if any(
             SequenceMatcher(None, text.casefold(), j.text.casefold()).ratio() > 0.85
             for j in self.memory.posts.values()
         ):
             return Result(status="no_content", reason="Повтор колонки")
-        review = Review.model_validate(
-            await self("column_check", {**context, "draft": draft.model_dump()})
-        )
+        review = await self("column_check", {**context, "draft": draft.model_dump()})
         return Result(
             status="ok" if review.approved else "needs_review",
             text=text,

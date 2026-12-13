@@ -76,7 +76,7 @@ class Desk:
                     c, history, preferences
                 )
             if not result.text:
-                status = "failed" if result.status == "error" else "skipped"
+                status = "skipped" if result.status == "no_content" else "failed"
                 return await self.store.transition(
                     job, status, reason=result.reason[:500], tokens=tokens
                 ), c

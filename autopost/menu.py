@@ -271,13 +271,37 @@ def memory_screen(c, history, page):
     return "\n\n".join(lines), keyboard(entries[:3], entries[3:], nav, back(c.id))
 
 
+def history_label(job):
+    if job.status not in {"failed", "skipped"} or not job.reason:
+        return STATUS[job.status]
+    icon = STATUS[job.status].split()[0]
+    reason = job.reason.removeprefix("Резервная колонка. ")
+    # Old jobs stored ambiguous messages. Don't infer which check failed.
+    for prefix, label in (
+        ("Лимит длины или посторонняя", "Длина или ссылка"),
+        ("Источник или выдержка", "Источник или цитата"),
+        ("Колонка — неверный формат", "Формат колонки"),
+        ("Автор колонки —", "Ответ автора колонки"),
+        ("Редактор колонки —", "Проверка колонки"),
+        ("Текст слишком длинный", "Превышена длина"),
+        ("Цитата №", "Цитата не найдена"),
+        ("Нет источника №", "Неверный источник"),
+        ("Для дайджеста", "Мало источников"),
+        ("Свежих материалов", "Нет свежих новостей"),
+    ):
+        if reason.startswith(prefix):
+            return f"{icon} {label}"
+    summary = " ".join(reason.partition(". ")[0].split()).rstrip(".")
+    if len(summary) > 24:
+        summary = summary[:23].rsplit(" ", 1)[0] + "…"
+    return f"{icon} {summary}"
+
+
 def history_screen(c, jobs):
     tz, timezone = clock(c.zone)
     rows = []
     for j in jobs:
-        label = STATUS[j.status]
-        if j.status == "skipped":
-            label = "⏭️ " + j.reason.partition(".")[0][:28]
+        label = history_label(j)
         rows.append([(f"{label} · #{j.id} · {date(j.changed, tz)}", f"job:{j.id}")])
     return f"📜 {c.title}\nПоследние выпуски · {timezone}", keyboard(
         [("🧠 Память канала", f"memory:{c.id}:0")], *rows, back(c.id)

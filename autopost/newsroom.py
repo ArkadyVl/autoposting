@@ -158,13 +158,17 @@ class Newsroom:
                 fallback_reason = result.reason
                 req = req.model_copy(update={"post_type": c.fallback})
                 result = await run(req)
-        if result.status == "needs_review" and result.text:
-            editor.revision = {"previous": result.text, "issues": result.reason[:500]}
+        if result.status == "needs_review" and editor.revision is None:
+            # A local rejection (length, URL, evidence) has no publishable
+            # Result.text. Editor retains the candidate only for this issue.
+            editor.revise(result.reason)
             revised = await run(req)
-            if revised.status == "ok" or revised.text:
+            if revised.text or not result.text:
                 result = revised
+        if editor.revision is not None and result.status in ("error", "needs_review"):
+            result.reason = f"{result.reason} Автоправка не помогла."
         if fallback_reason:
-            result.reason = f"Резервная колонка. {fallback_reason} {result.reason}"
+            result.reason = f"Резервная колонка. {result.reason} {fallback_reason}"
         urls = list(
             dict.fromkeys(
                 str(result.sources[e.source - 1].url) for e in result.evidence

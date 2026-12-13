@@ -1,14 +1,20 @@
 import asyncio
+import json
 import os
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, patch
 
-from autopost.contracts import Result
+import httpx
+from pydantic import SecretStr
+
+from autopost.contracts import Result, Source
 from autopost.db import Notice, Store
 from autopost.desk import Desk
-from autopost.newsroom import gateway, parse_page
+from autopost.llm import Gateway
+from autopost.newsroom import Newsroom, gateway, parse_page
 
 
 class DeskTest(unittest.IsolatedAsyncioTestCase):
@@ -177,6 +183,46 @@ class DeskTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((await self.manual()).status, "skipped")
         self.assertEqual((await self.manual()).status, "skipped")
+
+    async def test_unverified_retry_never_publishes_or_blocks_next_issue(self):
+        await self.set_field("image", "ai")
+        await self.scheduled()
+        item = Source(
+            title="Космос",
+            summary="Обсерватория открыла новый зал.",
+            url="https://example.org/a",
+            published=datetime.now(UTC),
+        )
+        draft = {
+            "text": "Обсерватория закрылась на неопределённый срок.",
+            "evidence": [{"source": 1, "quote": "Обсерватория закрылась"}],
+        }
+        response = {
+            "choices": [{"message": {"content": json.dumps(draft)}}],
+            "usage": {"total_tokens": 70},
+        }
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, json=response)
+            )
+        ) as client:
+            model = Gateway(client, "groq", "test", SecretStr("fake"))
+            self.app.news = Newsroom(client)
+            with (
+                patch("autopost.newsroom.gateway", return_value=model),
+                patch("autopost.newsroom.search", return_value=[item]) as search,
+                patch.object(self.app.news, "illustrate") as illustrate,
+            ):
+                job, _ = await self.app.work()
+        self.assertEqual(job.status, "failed")
+        self.assertEqual(job.tokens, 140)
+        self.assertIn("Цитата №1", job.reason)
+        self.assertFalse(job.text or job.urls or job.active)
+        self.bot.send_message.assert_not_called()
+        self.bot.send_photo.assert_not_called()
+        illustrate.assert_not_awaited()
+        search.assert_awaited_once()
+        await self.store.enqueue(1, self.cid)
 
     async def test_cover_missing_pauses_auto(self):
         await self.set_field("image", "article")
