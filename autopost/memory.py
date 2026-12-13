@@ -74,8 +74,3 @@ def preferences(votes, examples):
             for j in examples
         ],
     }
-
-
-def avoid_phrases(text, phrases):
-    normalized = " ".join(text.lower().split())
-    return next((phrase for phrase in phrases if phrase in normalized), "")

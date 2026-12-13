@@ -29,15 +29,20 @@ def validation_field(error):
     )
 
 
-def text_issue(text, limit):
-    issues = []
-    if len(text) > limit:
-        issues.append(
-            f"Текст слишком длинный. Сократи с {len(text)} до {limit} знаков."
-        )
+def link_issue(text):
     if re.search(r"https?://|t\.me/|www\.", text, re.IGNORECASE):
-        issues.append("Ссылка в тексте. Убери все ссылки из поста.")
-    return " ".join(issues)
+        return "Ссылка в тексте. Убери все ссылки из поста."
+    return ""
+
+
+def oversized(text, limit, **references):
+    # Only retain drafts after checking URLs, duplicates and citations.
+    return Result(
+        status="needs_review",
+        reason=f"Текст слишком длинный. Сократи с {len(text)} до {limit} знаков. Редактор текст не проверял.",
+        text=text,
+        **references,
+    )
 
 
 def original_quote(quote, source):
@@ -77,7 +82,7 @@ async def generate(req: Request, client, model, *, finder=search, now=None) -> R
                 return Result(status="no_content", reason="Автор пропустил тему")
             draft = Draft.from_reply(raw)
             text = draft.text
-            if issue := text_issue(text, req.max_chars):
+            if issue := link_issue(text):
                 return Result(status="needs_review", reason=issue)
             if any(
                 SequenceMatcher(None, text.casefold(), p.casefold()).ratio() > 0.85
@@ -96,7 +101,7 @@ async def generate(req: Request, client, model, *, finder=search, now=None) -> R
                 if not quote:
                     return Result(
                         status="needs_review",
-                        reason=f"Цитата №{number} не найдена в источнике №{e.source}. Скопируй дословно фрагмент title или summary либо убери неподтверждённое утверждение.",
+                        reason=f"Цитата №{number} не найдена в источнике №{e.source}. Выбери фрагмент из того же источника либо убери неподтверждённое утверждение.",
                     )
                 e.quote = quote
                 cited[e.source] = s
@@ -104,6 +109,10 @@ async def generate(req: Request, client, model, *, finder=search, now=None) -> R
                 return Result(
                     status="needs_review",
                     reason="Для дайджеста нужны цитаты минимум из двух разных источников.",
+                )
+            if len(text) > req.max_chars:
+                return oversized(
+                    text, req.max_chars, sources=items, evidence=draft.evidence
                 )
             stage = "Редактор"
             verdict = Review.model_validate(

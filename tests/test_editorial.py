@@ -111,12 +111,134 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
         result, *_ = await self.write([{"text": "95% поддержали решение. " + TEXT}] * 2)
         self.assertEqual(result.status, "needs_review")
 
+    async def test_passage_id_selects_exact_source_and_reaches_review(self):
+        self.c.post_type = "новость"
+        title = "Банк поменял условия кредитования"
+        second = Source.model_validate(
+            {**SOURCE.model_dump(), "url": "https://example.org/b", "title": title}
+        )
+        draft = {**DRAFT, "evidence": [{"source": 2, "passage": 1}]}
+        result, urls, *_ = await self.write([draft, OK], [SOURCE, second])
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(urls, [str(second.url)])
+        author, review = self.model.await_args_list
+        self.assertEqual(author.args[1]["sources"][2]["passages"][1], QUOTE)
+        self.assertEqual(
+            review.args[1]["draft"]["evidence"], [{"source": 2, "quote": QUOTE}]
+        )
+        self.assertEqual(list(review.args[1]["sources"]), [2])
+        self.assertEqual(review.args[1]["sources"][2]["summary"], QUOTE)
+        self.assertNotIn("passages", review.args[1]["sources"][2])
+
+    async def test_bad_passage_never_reaches_reviewer(self):
+        self.c.post_type = "новость"
+        for item in (
+            {"passage": 0},
+            {"passage": 5},
+            {"passage": True},
+            {"passage": 1, "source": 2},
+            {"passage": 1, "quote": "Выдуманный факт."},
+        ):
+            with self.subTest(item=item):
+                bad = {**DRAFT, "evidence": [{"source": 1, **item}]}
+                result, urls, *_ = await self.write([bad, bad], [SOURCE])
+                self.assertEqual(result.status, "error")
+                self.assertFalse(result.text or urls)
+                self.assertEqual(
+                    [a.args[0] for a in self.model.await_args_list], ["write", "write"]
+                )
+
+    async def test_shorten_only_body_then_verify_again(self):
+        self.c.post_type = "новость"
+        self.c.max_chars = 1200
+        self.c.image = "article"
+        long = {**DRAFT, "text": "я" * 951}
+        result, urls, *_ = await self.write(
+            [long, {"text": DRAFT["text"]}, OK], [SOURCE]
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(urls, [str(SOURCE.url)])
+        self.search.assert_awaited_once()
+        calls = self.model.await_args_list
+        self.assertEqual([c.args[0] for c in calls], ["write", "shorten", "check"])
+        payload = calls[1].args[1]
+        self.assertNotIn("memory", payload)
+        self.assertNotIn("sources", payload)
+        self.assertEqual(payload["evidence"], [QUOTE])
+        self.assertEqual(payload["max_chars"], 950)
+        self.assertLess(payload["target_words"], calls[0].args[1]["target_words"])
+        self.assertEqual(calls[-1].args[1]["draft"], DRAFT)
+
+    async def test_shorten_cannot_bypass_review(self):
+        self.c.post_type = "новость"
+        long = {**DRAFT, "text": "я" * 901}
+        result, *_ = await self.write(
+            [long, {"text": TEXT}, {"approved": False, "reason": "Потеряна оговорка"}],
+            [SOURCE],
+        )
+        self.assertEqual(result.status, "needs_review")
+        self.assertIn("Потеряна оговорка", result.reason)
+        self.assertEqual(self.model.await_count, 3)
+        for retry in (
+            {"text": "я" * 930},
+            {"text": TEXT + " https://example.com"},
+            TimeoutError(),
+        ):
+            result, urls, *_ = await self.write([long, retry], [SOURCE])
+            self.assertEqual(result.status, "needs_review")
+            self.assertTrue(result.text)
+            self.assertNotIn("https:", result.text)
+            self.assertEqual(urls, [str(SOURCE.url)])
+            self.assertEqual(self.model.await_count, 2)
+
+    async def test_shortened_column_still_obeys_no_numbers(self):
+        result, *_ = await self.write([{"text": "я" * 901}, {"text": "80% " + TEXT}])
+        self.assertEqual(result.status, "needs_review")
+        self.assertIn("цифры", result.reason)
+        self.assertEqual(self.model.await_count, 2)
+
+    async def test_repeated_opening_triggers_targeted_rewrite(self):
+        start = "Каждый раз у кассы я думаю о том, "
+        self.old.text = start + "почему не взял пакет из дома."
+        result, *_ = await self.write(
+            [
+                {"text": start + "что важнее для моих знакомых покупателей."},
+                {"text": TEXT},
+                OK,
+            ]
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertIn(
+            "Начало повторяет",
+            self.model.await_args_list[1].args[1]["revision"]["issues"],
+        )
+
+    async def test_remove_filler_before_limit_and_before_review(self):
+        self.c.post_type = "новость"
+        self.c.max_chars = 200
+        body = (
+            QUOTE
+            + " Важная для меня деталь — какие условия останутся у тех, кто уже подписал договор. Я бы сначала проверил свой экземпляр и только потом стал считать переплату."
+        )
+        for raw in (
+            body.replace(" ", "  "),
+            body + "\n\nА что думаете вы?",
+            "Важно отметить, что " + body[0].lower() + body[1:],
+        ):
+            self.assertGreater(len(raw), 200)
+            result, *_ = await self.write([{**DRAFT, "text": raw}, OK], [SOURCE])
+            self.assertEqual(result.status, "ok")
+            self.assertEqual(result.text, body)
+            self.assertEqual(self.model.await_count, 2)
+            self.assertEqual(
+                self.model.await_args_list[-1].args[1]["draft"]["text"], body
+            )
+
     async def test_local_rejections_get_one_rewrite_on_same_sources(self):
         self.c.post_type = "новость"
         self.c.max_chars = 1200
         self.c.image = "article"
         for issue, changes in (
-            ("950", {"text": "я" * 951}),
             ("Ссылка", {"text": TEXT + " https://example.org/b"}),
             (
                 "Цитата №1",

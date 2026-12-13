@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import logging
 import os
 from urllib.parse import urlsplit
 
@@ -16,6 +17,8 @@ from .db import Notice
 from .editorial import COLUMNS, Editor
 from .feeds import search
 from .llm import PROMPTS, Gateway
+
+logger = logging.getLogger(__name__)
 
 SITES = {
     "habr.com",
@@ -159,12 +162,21 @@ class Newsroom:
                 req = req.model_copy(update={"post_type": c.fallback})
                 result = await run(req)
         if result.status == "needs_review" and editor.revision is None:
-            # A local rejection (length, URL, evidence) has no publishable
-            # Result.text. Editor retains the candidate only for this issue.
-            editor.revise(result.reason)
+            editor.revise(
+                result.reason,
+                shorten=result if len(result.text) > req.max_chars else None,
+            )
             revised = await run(req)
             if revised.text or not result.text:
                 result = revised
+            elif revised.status == "error":
+                result.reason += " " + revised.reason
+        # Never block the channel on a draft too large for the edit screen.
+        if result.status == "needs_review" and (
+            len(result.text) > 3000 or len(result.text.encode("utf-16-le")) // 2 > 4000
+        ):
+            result = Result(status="error", reason=result.reason)
+
         if editor.revision is not None and result.status in ("error", "needs_review"):
             result.reason = f"{result.reason} Автоправка не помогла."
         if fallback_reason:
@@ -173,6 +185,19 @@ class Newsroom:
             dict.fromkeys(
                 str(result.sources[e.source - 1].url) for e in result.evidence
             )
+        )
+        # No source material, response bodies, prompts or user identifiers.
+        repair = "none"
+        if editor.revision is not None:
+            repair = "shorten" if editor.to_shorten is not None else "revise"
+        logger.info(
+            "Generation genre=%s status=%s repair=%s chars=%d limit=%d tokens=%d",
+            req.post_type,
+            result.status,
+            repair,
+            len(result.text),
+            req.max_chars,
+            model.tokens,
         )
         return result, urls, model.tokens, photos.get(urls[0], "") if urls else ""
 

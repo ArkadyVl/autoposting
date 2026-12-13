@@ -6,19 +6,21 @@ from difflib import SequenceMatcher
 from pydantic import Field, ValidationError
 
 from .contracts import Contract, Draft, Result, Review
-from .core import TYPES, ReplyError, text_issue, validation_field
+from .core import TYPES, ReplyError, link_issue, oversized, validation_field
 from .llm import PROMPTS
-from .memory import Memory, avoid_phrases
+from .memory import Memory
+from .passages import numbered_sources, resolve
+from .style import clean_copy, style_issue
 
 COLUMNS = {"мнение", "контраргумент"}
 
 
-class Column(Contract):
+class Body(Contract):
     text: str = Field(min_length=40)
 
 
 STAGES = {
-    "column": ("Автор колонки", Column),
+    "column": ("Автор колонки", Body),
     "column_check": ("Редактор колонки", Review),
     "write": ("Автор", Draft),
     "check": ("Редактор", Review),
@@ -45,6 +47,7 @@ class Editor:
         self.memory = Memory(history)
         self.revision = None
         self.previous = ""
+        self.to_shorten = None
         self.criteria = (PROMPTS / "rubric.md").read_text(encoding="utf8")
         self.context = {
             "voice": c.voice,
@@ -55,11 +58,14 @@ class Editor:
             "style_example": c.sample,
         }
 
-    def revise(self, issue):
+    def revise(self, issue, *, shorten=None):
+        self.to_shorten = shorten
         self.revision = {"previous": self.previous[:4000], "issues": issue[:500]}
 
     async def __call__(self, stage, data):
         writing = STAGES[stage][1] is not Review
+        if writing and self.to_shorten is not None:
+            return await self._shorten(data["request"])
         # Full history stays local for duplicate detection in core.generate.
         payload = {
             **data,
@@ -71,12 +77,17 @@ class Editor:
         if writing:
             self.previous = ""
             payload["target_chars"] = data["request"]["max_chars"] * 4 // 5
+            payload["target_words"] = payload["target_chars"] // 7
             payload["revision"] = self.revision
+            if stage == "write":
+                payload["sources"] = numbered_sources(data["sources"])
         else:
             payload["criteria"] = self.criteria
-            phrase = avoid_phrases(data["draft"]["text"], self.context["avoid"])
-            if phrase:
-                return Review(approved=False, reason=f"Перепиши без штампа «{phrase}».")
+            issue = style_issue(
+                data["draft"]["text"], self.context["avoid"], self.memory.posts.values()
+            )
+            if issue:
+                return Review(approved=False, reason=issue)
         try:
             return await self._reply(stage, payload)
         except ReplyError as err:
@@ -90,6 +101,34 @@ class Editor:
                 stage,
                 {**payload, "full_post": self.memory.opened, "revision": retry},
             )
+
+    async def _shorten(self, request):
+        # Reuse the already matched evidence. Only the body can change here.
+        candidate = self.to_shorten
+        target = request["max_chars"] * 2 // 3
+        answer = await self.model(
+            "shorten",
+            {
+                "text": candidate.text,
+                "language": request["language"],
+                "genre": request["post_type"],
+                "target_chars": target,
+                "target_words": target // 7,
+                "max_chars": request["max_chars"],
+                "avoid": self.context["avoid"],
+                "evidence": [e.quote for e in candidate.evidence],
+            },
+        )
+        try:
+            body = Body.model_validate(answer)
+            text = clean_copy(body.text)
+            if candidate.evidence:
+                return Draft(text=text, evidence=candidate.evidence)
+            return Body(text=text)
+        except ValidationError as err:
+            raise ReplyError(
+                "Сокращение — " + format_issue(err.errors(include_input=False)[0])
+            ) from None
 
     async def _reply(self, stage, payload):
         name, schema = STAGES[stage]
@@ -106,10 +145,11 @@ class Editor:
         if writing and answer == {"skip": True}:
             return answer
         if writing and isinstance(answer, dict) and isinstance(answer.get("text"), str):
-            self.previous = answer["text"]
+            self.previous = clean_copy(answer["text"])
+            answer = {**answer, "text": self.previous}
         try:
             if schema is Draft:
-                return Draft.from_reply(answer)
+                return Draft.from_reply(resolve(answer, payload["sources"]))
             return schema.model_validate(answer)
         except ValidationError as err:
             issue = format_issue(err.errors(include_input=False)[0])
@@ -124,19 +164,21 @@ class Editor:
         if draft == {"skip": True}:
             return Result(status="no_content", reason="Нет новой мысли для колонки")
         text = draft.text
-        if issue := text_issue(text, req.max_chars):
+        if issue := link_issue(text):
             return Result(status="needs_review", reason=issue)
         if re.search(r"\d", text):
             return Result(
                 status="needs_review",
                 reason="В колонке есть цифры. Убери неподтверждённые данные.",
-                text=text,
+                text=text if len(text) <= req.max_chars else "",
             )
         if any(
             SequenceMatcher(None, text.casefold(), j.text.casefold()).ratio() > 0.85
             for j in self.memory.posts.values()
         ):
             return Result(status="no_content", reason="Повтор колонки")
+        if len(text) > req.max_chars:
+            return oversized(text, req.max_chars)
         review = await self("column_check", {**context, "draft": draft.model_dump()})
         return Result(
             status="ok" if review.approved else "needs_review",

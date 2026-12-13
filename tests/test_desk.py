@@ -240,6 +240,57 @@ class DeskTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.manual()).status, "skipped")
         self.assertEqual((await self.manual()).status, "skipped")
 
+    async def test_scheduled_shortening_with_numbered_evidence(self):
+        await self.set_field("max_chars", 500)
+        await self.scheduled()
+        story = "Обсерватория открыла новый зал. Вход свободный до конца мая."
+        source = Source(
+            title="Космос",
+            summary=story,
+            url="https://example.org/a",
+            published=datetime.now(UTC),
+        )
+        answers = iter(
+            [
+                {"text": story * 10, "evidence": [{"source": 1, "passage": 1}]},
+                {"text": story},
+                {"approved": True, "reason": "Условия сохранены."},
+            ]
+        )
+        requests = []
+
+        def respond(request):
+            messages = json.loads(request.content)["messages"]
+            requests.append(json.loads(messages[1]["content"]))
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": json.dumps(next(answers))}}],
+                    "usage": {"total_tokens": 70},
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            model = Gateway(client, "openrouter", "test", SecretStr("fake"))
+            self.app.news = Newsroom(client)
+            with (
+                patch("autopost.newsroom.gateway", return_value=model),
+                patch("autopost.newsroom.search", return_value=[source]) as search,
+                self.assertLogs("autopost.newsroom", level="INFO") as logs,
+            ):
+                job, _ = await self.app.work()
+        self.assertIn("repair=shorten", logs.output[0])
+        self.assertNotIn(story, logs.output[0])
+        self.assertEqual(requests[0]["sources"]["1"]["passages"]["1"], story)
+        self.assertEqual(requests[1]["max_chars"], 500)
+        self.assertEqual(
+            requests[2]["draft"]["evidence"], [{"source": 1, "quote": story}]
+        )
+        self.assertEqual((job.status, job.text, job.tokens), ("posted", story, 210))
+        self.assertEqual(job.urls, [str(source.url)])
+        self.bot.send_message.assert_awaited_once()
+        search.assert_awaited_once()
+
     async def test_unverified_retry_never_publishes_or_blocks_next_issue(self):
         await self.set_field("image", "ai")
         await self.scheduled()
