@@ -17,6 +17,7 @@ class Gateway:
     def __init__(self, client, provider, model, key: SecretStr):
         if provider not in URLS or not model or not key.get_secret_value().strip():
             raise RuntimeError("Проверьте PROVIDER, MODEL и ключ выбранного провайдера")
+        self.provider = provider
         self.url = URLS[provider] + "/chat/completions"
         self.client, self.model, self.key = client, model, key
         self.tokens = 0
@@ -31,11 +32,23 @@ class Gateway:
             SecretStr(os.getenv(p.upper() + "_API_KEY", "")),
         )
 
+    def generation_options(self, stage):
+        if self.provider != "openrouter":
+            return {"max_completion_tokens": 2500}
+        if self.model == "deepseek/deepseek-v4.1-flash":
+            # OpenRouter defaults to high reasoning for this model. Both stages
+            # need compact JSON, and reasoning consumes the same output budget.
+            return {
+                "max_tokens": 4096 if stage == "write" else 2500,
+                "reasoning": {"effort": "none"},
+            }
+        return {"max_tokens": 2500}
+
     async def __call__(self, stage, data):
         prompt = (PROMPTS / (stage + ".md")).read_text(encoding="utf8")
         body = {
             "model": self.model,
-            "max_completion_tokens": 2500,
+            **self.generation_options(stage),
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": prompt},
@@ -65,16 +78,39 @@ class Gateway:
             usage = result.get("usage")
             if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int):
                 self.tokens += usage["total_tokens"]
-            return parse_response(result)
+            return parse_response(
+                result, limit=body.get("max_tokens", body.get("max_completion_tokens"))
+            )
 
 
-def parse_response(result):
+def length_error(result, limit):
+    usage = result.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    details = usage.get("completion_tokens_details")
+    counters = {
+        "лимит ответа": limit,
+        "вход": usage.get("prompt_tokens"),
+        "выход": usage.get("completion_tokens"),
+        "из них рассуждения": details.get("reasoning_tokens")
+        if isinstance(details, dict)
+        else None,
+    }
+    values = [
+        f"{label} {count}" for label, count in counters.items() if type(count) is int
+    ]
+    return "Ответ оборван по лимиту токенов (length)" + (
+        ". " + ", ".join(values) if values else ""
+    )
+
+
+def parse_response(result, *, limit=None):
     choices = result.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         raise RuntimeError("Нет choices[0] в ответе API")
     choice = choices[0]
     if choice.get("finish_reason") == "length":
-        raise RuntimeError("Ответ оборван по лимиту токенов (length)")
+        raise RuntimeError(length_error(result, limit))
     message = choice.get("message")
     if not isinstance(message, dict) or message.get("refusal"):
         raise RuntimeError("Нет сообщения или модель отказалась отвечать")
