@@ -101,16 +101,18 @@ def date(stamp, tz):
 
 
 async def home(store, owner, page=0):
-    channels = await store.channels(owner)
-    page = min(max(0, page), max(0, (len(channels) - 1) // 8))
+    page = max(0, page)
+    channels, more = await store.channel_page(owner, page)
+    if page and not channels:
+        return await home(store, owner)
     rows = [
         [(f"{'🟢' if c.interval else '⏸️'} {c.title[:42]}", f"channel:{c.id}")]
-        for c in channels[page * 8 : page * 8 + 8]
+        for c in channels
     ]
     nav = []
     if page:
         nav.append(("⬅️ Назад", f"home:{page - 1}"))
-    if (page + 1) * 8 < len(channels):
+    if more:
         nav.append(("➡️ Далее", f"home:{page + 1}"))
     return (
         "📢 AutoPost  •  Мои каналы\n\n"
@@ -129,9 +131,7 @@ async def home(store, owner, page=0):
 
 
 async def channel(store, owner, cid):
-    c = await store.channel(owner, cid)
-    history = await store.history(c.id)
-    active = next((j for j in history if j.active), None)
+    c, active_id, status = await store.overview(owner, cid)
     limit = min(950, c.max_chars) if c.image != "none" else c.max_chars
     text = (
         f"📢 {c.title}\n\n🎯 {c.topic or 'Задай тематику первого выпуска'}\n"
@@ -142,9 +142,9 @@ async def channel(store, owner, cid):
     if c.due:
         tz, label = clock(c.zone)
         text += f"\nСледующий запуск {date(c.due, tz)} · {label}"
-    if active:
+    if active_id:
         text += "\nПока выпуск открыт, следующие запуски пропускаются."
-        top = (f"{STATUS[active.status]}  #{active.id}", f"job:{active.id}")
+        top = (f"{STATUS[status]}  #{active_id}", f"job:{active_id}")
     elif c.topic:
         top = ("📝 Создать черновик", f"new:{cid}")
     else:

@@ -8,13 +8,14 @@ from aiogram.enums import ChatMemberStatus, ChatType
 from .db import Notice, now
 from .editorial import COLUMNS
 from .post import footer, preview, render_post
-from .screen import discard
+from .screen import LocalPanels, discard, exclusive
 
 logger = logging.getLogger(__name__)
 
 
 class Desk:
-    def __init__(self, store, bot, news, allowed):
+    def __init__(self, store, bot, news, allowed, *, combined=False):
+        self.panel = LocalPanels() if combined else exclusive
         self.store, self.bot, self.news, self.allowed = store, bot, news, allowed
 
     async def rights(self, owner, chat):

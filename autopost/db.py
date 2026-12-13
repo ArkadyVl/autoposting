@@ -201,13 +201,40 @@ class Store:
                     raise Notice("Канал уже подключён другим пользователем.") from None
                 return c
 
-    async def channels(self, owner):
+    async def channel_page(self, owner, page, size=8):
+        query = (
+            select(Channel.id, Channel.interval, Channel.title)
+            .where(Channel.owner == owner)
+            .order_by(Channel.id)
+            .limit(size + 1)
+        )
         async with self.session() as s:
-            return list(
-                await s.scalars(
-                    select(Channel).where(Channel.owner == owner).order_by(Channel.id)
-                )
-            )
+            rows = (await s.execute(query.offset(page * size))).all()
+        return rows[:size], len(rows) > size
+
+    async def overview(self, owner, cid):
+        # Job.active is unique and indexed, including for old channels.
+        query = (
+            select(Channel, Job.id, Job.status)
+            .outerjoin(Job, Job.active == Channel.id)
+            .where(Channel.id == cid, Channel.owner == owner)
+        )
+        async with self.session() as s:
+            row = (await s.execute(query)).first()
+            if not row:
+                raise Notice("Канал недоступен.")
+            return row
+
+    async def issue_list(self, owner, cid):
+        query = (
+            select(Job.id, Job.status, Job.changed, Job.reason)
+            .join(Channel, Channel.id == Job.channel)
+            .where(Channel.owner == owner, Job.channel == cid)
+            .order_by(Job.id.desc())
+            .limit(10)
+        )
+        async with self.session() as s:
+            return (await s.execute(query)).all()
 
     async def channel(self, owner, cid):
         async with self.session() as s:

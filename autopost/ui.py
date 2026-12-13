@@ -1,10 +1,12 @@
 """Inline navigation. The FSM stores only the field awaiting input."""
 
+import asyncio
 import logging
 import os
 import re
 import traceback
 from contextlib import suppress
+from time import perf_counter
 
 from aiogram import F, Router
 from aiogram.enums import ChatType
@@ -128,16 +130,37 @@ async def route(desk, state, uid, data):
         return await report(store, uid, cid), menu.keyboard(
             menu.back(cid) if cid else [("🔙 Мои каналы", "home")]
         )
+    if action in JOB_ACTIONS:
+        return await job_action(desk, state, uid, action, parts)
+    return await channel_action(desk, state, uid, action, parts)
+
+
+JOB_ACTIONS = {
+    "read",
+    "job",
+    "cover",
+    "dislike",
+    "vote",
+    "confirm",
+    "send",
+    "edit",
+    "reject",
+    "confirmed",
+    "closed",
+}
+
+
+async def job_action(desk, state, uid, action, parts):
+    store = desk.store
     key = int(parts[0])
+    j, c = await store.job(uid, key)
     if action == "read":
-        j, c = await store.job(uid, key)
         if j.status != "posted":
             raise Notice("Публикация недоступна.")
         return j.text, menu.keyboard(
             [("🔙 К памяти", f"memory:{c.id}:{int(parts[1])}")]
         )
     if action in ("job", "cover", "dislike", "vote"):
-        j, c = await store.job(uid, key)
         if action == "cover" and j.photo:
             post = preview(j, c)
             return (
@@ -154,26 +177,35 @@ async def route(desk, state, uid, data):
             await store.rate(uid, key, rating)
             j, c = await store.job(uid, key)
         return menu.job_screen(j, c)
-    if action in ("confirm", "send", "edit", "reject", "confirmed", "closed"):
-        version = int(parts[1])
-        j, c = await store.job(uid, key)
-        if j.version != version:
-            raise Notice("Кнопка устарела. Открой выпуск в меню.")
-        if action == "confirm":
-            question = Text(f"Опубликовать в «{c.title}»?\n\n", preview(j, c))
-            if len(question) > 4096:
-                raise Notice("Сократи текст перед публикацией.")
-            return question, menu.keyboard(
-                [("✅ Да, опубликовать", f"send:{key}:{version}")],
-                [("🔙 Вернуться", f"job:{key}")],
-            )
-        if action == "edit":
-            return await prompt(state, "edit", c.id, jid=key, version=version)
-        if action == "send":
-            j = await desk.publish(uid, key, version)
-        else:
-            j = await desk.change(uid, key, version, action)
-        return menu.job_screen(j, c)
+
+    version = int(parts[1])
+    if j.version != version:
+        raise Notice("Кнопка устарела. Открой выпуск в меню.")
+    if action == "confirm":
+        question = Text(f"Опубликовать в «{c.title}»?\n\n", preview(j, c))
+        if len(question) > 4096:
+            raise Notice("Сократи текст перед публикацией.")
+        return question, menu.keyboard(
+            [("✅ Да, опубликовать", f"send:{key}:{version}")],
+            [("🔙 Вернуться", f"job:{key}")],
+        )
+    if action == "edit":
+        return await prompt(state, "edit", c.id, jid=key, version=version)
+    if action == "send":
+        j = await desk.publish(uid, key, version)
+    else:
+        j = await desk.change(uid, key, version, action)
+    return menu.job_screen(j, c)
+
+
+async def channel_action(desk, state, uid, action, parts):
+    store = desk.store
+    key = int(parts[0])
+    if action == "channel":
+        return await menu.channel(store, uid, key)
+    if action == "new":
+        await store.enqueue(uid, key)
+        return await menu.channel(store, uid, key)
     c = await store.channel(uid, key)
     if action == "memory":
         return menu.memory_screen(
@@ -195,10 +227,8 @@ async def route(desk, state, uid, data):
         return await select_option(
             desk, state, uid, c, parts[1], int(parts[2]), action == "yes"
         )
-    if action == "new":
-        await store.enqueue(uid, key)
-    elif action == "history":
-        return menu.history_screen(c, await store.history(key))
+    if action == "history":
+        return menu.history_screen(c, await store.issue_list(uid, key))
     elif action == "remove":
         return (
             f"Отключить «{c.title}» и удалить его настройки и историю из базы? Посты в Telegram останутся.",
@@ -263,6 +293,14 @@ async def receive(desk, state, m):
     return await menu.channel(desk.store, uid, cid)
 
 
+async def acknowledge(q, timing):
+    start = perf_counter()
+    with suppress(TelegramAPIError, TimeoutError):
+        async with asyncio.timeout(2):
+            await q.answer()
+    timing["ack"] = perf_counter() - start
+
+
 def router(desk):
     r = Router()
 
@@ -292,8 +330,26 @@ def router(desk):
 
     @r.callback_query(F.message.chat.type == ChatType.PRIVATE)
     async def callback(q: CallbackQuery, state: FSMContext):
-        with suppress(TelegramAPIError):
-            await q.answer()
+        # Telegram can acknowledge the tap while the panel is being rendered.
+        started = perf_counter()
+        timing = {}
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(acknowledge(q, timing))
+            await handle_callback(q, state, timing)
+        elapsed = (perf_counter() - started) * 1000
+        if elapsed >= 500 or os.getenv("PROFILE_UI") == "1":
+            action = (q.data or "").partition(":")[0]
+            stages = " ".join(
+                f"{key}={seconds * 1000:.1f}ms" for key, seconds in timing.items()
+            )
+            log.info(
+                "UI action=%s %s total=%.1fms",
+                action if re.fullmatch("[a-z]{1,16}", action) else "unknown",
+                stages,
+                elapsed,
+            )
+
+    async def handle_callback(q, state, timing):
         if (
             not isinstance(q.message, Message)
             or not q.data
@@ -301,6 +357,7 @@ def router(desk):
         ):
             return
         uid = q.from_user.id
+        started = perf_counter()
         try:
             screen = await route(desk, state, uid, q.data)
         except Notice as err:
@@ -313,12 +370,17 @@ def router(desk):
             IndexError,
         ) as err:
             screen = menu_error(q.data, err)
+        timing["route"] = perf_counter() - started
+        display = perf_counter()
         await present(
             desk,
             uid,
             screen,
             source=q.message.message_id,
+            timing=timing,
             waiting=bool(await state.get_state()),
         )
+
+        timing["display"] = perf_counter() - display - timing["panel"]
 
     return r

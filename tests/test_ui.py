@@ -1,5 +1,7 @@
 """Simulate Telegram updates through the actual aiogram Dispatcher."""
 
+import asyncio
+import os
 import unittest
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -7,8 +9,15 @@ from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfoNotFoundError
 
 from aiogram import Bot, Dispatcher
-from aiogram.methods import DeleteMessage, EditMessageText, SendMessage, SendPhoto
+from aiogram.methods import (
+    AnswerCallbackQuery,
+    DeleteMessage,
+    EditMessageText,
+    SendMessage,
+    SendPhoto,
+)
 from aiogram.types import Update
+from sqlalchemy import event
 
 from autopost.contracts import Source
 from autopost.db import Store
@@ -44,7 +53,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             return True
 
         self.bot.session = AsyncMock(side_effect=fake)
-        self.app = Desk(self.store, self.bot, Newsroom(None), {100})
+        self.app = Desk(self.store, self.bot, Newsroom(None), {100}, combined=True)
         self.dp = Dispatcher()
         self.dp.include_router(router(self.app))
         self.cid = (await self.store.connect(100, -1001111111111, "Редакция")).id
@@ -77,6 +86,78 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(self.sent), count + 1)
         return self.sent[-1]
+
+    async def test_warm_navigation_reads_only_current_overview(self):
+        await self.feed("/start")
+        await self.store.configure(100, self.cid, "topic", "Свежие настройки")
+        await self.store.enqueue(100, self.cid)
+        statements = []
+
+        @event.listens_for(self.store.engine.sync_engine, "before_cursor_execute")
+        def collect(conn, cursor, statement, params, context, many):
+            statements.append(statement)
+
+        with (
+            patch.dict(os.environ, PROFILE_UI="1"),
+            self.assertLogs("autopost.ui", level="INFO") as logs,
+        ):
+            view = await self.feed(callback=f"channel:{self.cid}")
+        self.assertIn("Свежие настройки", view.text)
+        self.assertIn("В очереди", view.reply_markup.inline_keyboard[0][0].text)
+        self.assertEqual(len(statements), 1)
+        self.assertNotIn("jobs.text", statements[0])
+        for stage in ("ack=", "route=", "panel=", "display=", "total="):
+            self.assertIn(stage, logs.output[0])
+        self.assertNotIn("Свежие настройки", logs.output[0])
+
+    async def test_delayed_ack_does_not_block_edit(self):
+        await self.feed("/start")
+        original = self.bot.session.side_effect
+        edit_started = asyncio.Event()
+
+        async def delayed(bot, method, **kwargs):
+            if isinstance(method, AnswerCallbackQuery):
+                await asyncio.wait_for(edit_started.wait(), 1)
+                self.assertTrue(edit_started.is_set())
+            elif isinstance(method, EditMessageText):
+                edit_started.set()
+            return await original(bot, method, **kwargs)
+
+        self.bot.session.side_effect = delayed
+        async with asyncio.timeout(1):
+            await self.feed(callback=f"channel:{self.cid}")
+
+    async def test_panels_survive_restart_and_separate_process_mode(self):
+        from autopost.screen import LocalPanels, exclusive, present
+
+        await self.feed("/start")
+        await self.feed(callback=f"field:{self.cid}:topic")
+        self.app.panel = exclusive
+        await present(self.app, 100, ("Готово", None), notification=22)
+        self.app.panel = LocalPanels()
+        result = await self.feed("Финансы")
+        self.assertIsInstance(result, EditMessageText)
+        self.assertEqual(
+            result.reply_markup.inline_keyboard[-1][0].callback_data, "job:22"
+        )
+
+    async def test_concurrent_panels_serialize_per_owner(self):
+        from autopost.screen import present
+
+        await asyncio.gather(
+            *(present(self.app, 100, (str(i), None)) for i in range(5))
+        )
+        self.assertEqual(sum(isinstance(m, SendMessage) for m in self.sent), 1)
+        self.assertEqual(sum(isinstance(m, EditMessageText) for m in self.sent), 4)
+
+    async def test_home_pages_are_owner_scoped(self):
+        for i in range(9):
+            await self.store.connect(100, -1002000000000 - i, f"Канал {i}")
+        await self.store.connect(101, -1003000000000, "Чужой")
+        page = await self.feed(callback="home:1")
+        labels = [b.text for row in page.reply_markup.inline_keyboard for b in row]
+        self.assertTrue(any("Канал 8" in label for label in labels))
+        self.assertFalse(any("Чужой" in label for label in labels))
 
     async def test_navigation(self):
         screen = await self.feed("/start", uid=567)

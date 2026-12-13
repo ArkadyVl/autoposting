@@ -154,7 +154,7 @@ class DeskTest(unittest.IsolatedAsyncioTestCase):
         self.bot.send_message.assert_not_called()
         await self.app.change(1, j.id, j.version, "reject")
         await self.store.disconnect(1, self.cid)
-        self.assertFalse(await self.store.channels(1))
+        self.assertFalse((await self.store.channel_page(1, 0))[0])
 
     async def test_photo(self):
         await self.set_field("photo", "file")

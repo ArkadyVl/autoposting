@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from collections import defaultdict
 from contextlib import asynccontextmanager, suppress
 
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
@@ -18,6 +19,31 @@ async def discard(bot, uid, message_id):
     if message_id:
         with suppress(TelegramAPIError):
             await bot.delete_message(uid, message_id)
+
+
+class LocalPanels:
+    """Single-process UI and worker share a lock and one panel per owner."""
+
+    def __init__(self):
+        self.locks = defaultdict(asyncio.Lock)
+        self.panels = {}
+
+    @asynccontextmanager
+    async def __call__(self, store, uid, bot_id):
+        key = (uid, bot_id)
+        async with self.locks[key]:
+            panel = self.panels.pop(key, None)
+            if panel is None:
+                async with store.session() as session:
+                    panel = await session.get(Panel, key)
+                if panel is None:
+                    panel = Panel(owner=uid, bot=bot_id, busy_until=0)
+            # Detached while Telegram is in flight. Failed operations leave
+            # no cached state. SQLAlchemy skips writes for unchanged values.
+            yield panel
+            async with store.session.begin() as session:
+                session.add(panel)
+            self.panels[key] = panel
 
 
 @asynccontextmanager
@@ -64,11 +90,16 @@ async def exclusive(store, uid, bot_id):
             )
 
 
-async def present(desk, uid, screen, *, source=None, waiting=False, notification=None):
+async def present(
+    desk, uid, screen, *, source=None, waiting=False, notification=None, timing=None
+):
     text, kb, *media = screen
     content = text if isinstance(text, Text) else Text(text)
     bot = desk.bot
-    async with exclusive(desk.store, uid, bot.id) as panel:
+    started = time.perf_counter()
+    async with desk.panel(desk.store, uid, bot.id) as panel:
+        if timing is not None:
+            timing["panel"] = time.perf_counter() - started
         if notification and panel.busy_until > now():
             panel.pending = notification
             return

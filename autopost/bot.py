@@ -43,7 +43,7 @@ async def serve(mode="all"):
     try:
         await store.init()
         async with httpx.AsyncClient(proxy=proxy, timeout=50) as client:
-            desk = Desk(store, bot, Newsroom(client), allowed)
+            desk = Desk(store, bot, Newsroom(client), allowed, combined=mode == "all")
             if mode == "worker":
                 await run_worker(desk)
                 return
