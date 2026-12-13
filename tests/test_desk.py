@@ -6,6 +6,7 @@ import unittest
 from datetime import UTC, datetime
 from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from pydantic import SecretStr
@@ -27,7 +28,7 @@ class DeskTest(unittest.IsolatedAsyncioTestCase):
         self.bot = AsyncMock()
         self.bot.id = 42
         self.bot.get_chat.return_value = Obj(
-            id=-1001234567890, type="channel", title="Тест"
+            id=-1001234567890, type="channel", title="Тест", username="testchannel"
         )
         self.bot.get_chat_member.side_effect = lambda chat, user: (
             Obj(status="administrator", can_post_messages=True)
@@ -99,6 +100,22 @@ class DeskTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(self.app.work(), self.app.work())
         self.bot.send_message.assert_awaited_once()
         self.news.write.assert_awaited_once()
+        sent = self.bot.send_message.await_args.kwargs
+        self.assertNotIn("reply_markup", sent)
+        self.assertTrue(sent["disable_web_page_preview"])
+        self.assertEqual(
+            sent["text"], "📰 Текст поста\n\nПодписаться | Поделиться | Источник"
+        )
+        edited = self.bot.edit_message_text.await_args.kwargs
+        self.assertEqual(edited["message_id"], 15)
+        self.assertEqual(edited["text"], sent["text"])
+        self.assertNotIn("reply_markup", edited)
+        subscribe, share, source = edited["entities"]
+        self.assertEqual(subscribe.url, "https://t.me/testchannel")
+        self.assertEqual(source.url, "https://example.org")
+        self.assertEqual(
+            parse_qs(urlsplit(share.url).query)["url"], ["https://t.me/testchannel/15"]
+        )
         await self.manual()
         self.assertEqual(self.news.write.await_args.args[1][0].status, "posted")
 
@@ -146,6 +163,45 @@ class DeskTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(j.photo, "file")
         await self.app.publish(1, j.id, j.version)
         self.bot.send_photo.assert_awaited_once()
+        sent = self.bot.send_photo.await_args.kwargs
+        self.assertNotIn("reply_markup", sent)
+        self.assertTrue(sent["caption"].endswith("Подписаться | Поделиться | Источник"))
+        edited = self.bot.edit_message_caption.await_args.kwargs
+        self.assertEqual(edited["caption"], sent["caption"])
+        self.assertEqual(edited["message_id"], 12)
+        self.assertEqual(
+            parse_qs(urlsplit(edited["caption_entities"][1].url).query)["url"],
+            ["https://t.me/testchannel/12"],
+        )
+
+    async def test_share_failure_keeps_confirmed_delivery(self):
+        j = await self.manual()
+        self.bot.edit_message_text.side_effect = TimeoutError()
+        with self.assertLogs("autopost.desk", level="WARNING"):
+            posted = await self.app.publish(1, j.id, j.version)
+        self.assertEqual((posted.status, posted.message_id), ("posted", 15))
+        with self.assertRaises(Notice):
+            await self.app.publish(1, j.id, j.version)
+        self.bot.send_message.assert_awaited_once()
+        share = self.bot.send_message.await_args.kwargs["entities"][1]
+        self.assertEqual(
+            parse_qs(urlsplit(share.url).query)["url"], ["https://t.me/testchannel"]
+        )
+
+    async def test_photo_edit_counts_footer_and_utf16_and_does_not_duplicate(self):
+        await self.set_field("photo", "file")
+        j = await self.manual()
+        suffix = "\n\nПодписаться | Поделиться | Источник"
+        body = "📊" + "я" * (1024 - len(suffix) - 2)
+        with self.assertRaises(Notice):
+            await self.app.change(1, j.id, j.version, "edit", body + "!")
+        edited = await self.app.change(1, j.id, j.version, "edit", body + suffix)
+        self.assertEqual(edited.text, body)
+        self.bot.send_photo.return_value = Obj(message_id=16)
+        await self.app.publish(1, edited.id, edited.version)
+        self.assertEqual(
+            self.bot.send_photo.await_args.kwargs["caption"], body + suffix
+        )
 
     def test_no_paid_fallback(self):
         with (

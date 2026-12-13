@@ -4,10 +4,11 @@ import os
 from datetime import datetime
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.utils.formatting import Text
 
 from .db import OPTIONS
-from .desk import links
 from .memory import RATINGS, Memory
+from .post import GENRE_ICON, other_sources, preview
 from .schedule import ZoneError, zone
 
 LABELS = {
@@ -49,21 +50,6 @@ STATUS = {
     "failed": "⚠️ Ошибка",
     "skipped": "⏭️ Пропущен",
     "closed": "🔒 Закрыт",
-}
-GENRE_ICON = {
-    "новость": "📰",
-    "юмор": "😂",
-    "сатира": "🎭",
-    "совет": "💡",
-    "интересный факт": "🔍",
-    "разбор": "🧐",
-    "дайджест": "🗂",
-    "миф или правда": "⚖️",
-    "прогноз": "🔮",
-    "мнение": "💭",
-    "контраргумент": "🔥",
-    "микс": "🎲",
-    "пропустить": "⏭️",
 }
 RATING_ICONS = ("👍", "🥱", "🤖", "🎯", "😂", "📏", "❌", "💭", "💬")
 
@@ -351,15 +337,19 @@ def job_screen(j, c):
         info += "\n\n" + j.reason[:500]
     if j.active and j.revision != c.revision:
         info += "\nНастройки изменились после создания выпуска."
-    if j.text:
-        if len(info) + len(j.text) > 4090:
-            info = f"#{j.id} • {STATUS[j.status]}"
-        info += "\n\n" + j.text
     markup = keyboard(*rows, back(c.id))
-    sources = links(j.urls)
-    if sources:
-        markup.inline_keyboard.extend(sources.inline_keyboard)
-    return info, markup
+    if not j.text:
+        return info, markup
+    post = preview(j, c)
+    card = Text(info, other_sources(j.urls), "\n\n", post)
+    if len(card) > 4096:
+        card = Text(f"#{j.id} • {STATUS[j.status]}\n\n", post)
+    if len(card) > 4096:
+        return (
+            "Текст слишком длинный для предпросмотра. Сократи его перед отправкой.",
+            markup,
+        )
+    return card, markup
 
 
 async def notify(desk, j, c):

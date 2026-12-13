@@ -94,6 +94,7 @@ class Job(Base):
     tokens: Mapped[int] = mapped_column(default=0)
     photo: Mapped[str] = mapped_column(default="")
     message_id: Mapped[int | None] = mapped_column(BigInteger)
+    username: Mapped[str] = mapped_column(server_default="")
 
     genre: Mapped[str] = mapped_column(server_default="")
     until: Mapped[int | None] = mapped_column(BigInteger)
@@ -125,7 +126,10 @@ def upgrade(conn):
             ("voice", "notes", "profanity", "fallback", "zone", "days", "windows"),
         ),
         (Panel.__table__, ("lease",)),
-        (Job.__table__, ("genre", "until", "summary", "rating", "comment", "original")),
+        (
+            Job.__table__,
+            ("genre", "until", "summary", "rating", "comment", "original", "username"),
+        ),
     ):
         existing = {col["name"] for col in schema.get_columns(table.name)}
         for name in names:

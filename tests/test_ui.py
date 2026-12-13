@@ -25,10 +25,14 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.bot = Bot("42:fake")
         self.addAsyncCleanup(self.bot.session.close)
         self.sent = []
+        self.channel_edits = []
         self.deleted = []
         self.last_id = 100
 
         async def fake(bot, method, **kwargs):
+            if isinstance(method, EditMessageText) and method.chat_id < 0:
+                self.channel_edits.append(method)
+                return True
             if isinstance(method, DeleteMessage):
                 self.deleted.append(method.message_id)
             if isinstance(method, (SendMessage, SendPhoto)):
@@ -168,21 +172,28 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             queued,
             "draft",
             text="Первый тестовый выпуск",
-            urls=["https://example.org/a"],
+            username="redaction",
+            urls=["https://example.org/a", "https://example.org/b"],
         )
         preview = await self.feed(callback=f"job:{job.id}")
         self.assertIn("Первый тестовый выпуск", preview.text)
-        self.assertEqual(
-            preview.reply_markup.inline_keyboard[-1][0].url, "https://example.org/a"
+        self.assertFalse(
+            any(b.url for row in preview.reply_markup.inline_keyboard for b in row)
         )
+        self.assertIn("https://example.org/b", [e.url for e in preview.entities])
+        self.assertEqual(preview.entities[-1].url, "https://example.org/a")
+        self.assertTrue(preview.text.endswith("Подписаться | Поделиться | Источник"))
         check = await self.feed(
             callback=preview.reply_markup.inline_keyboard[0][0].callback_data
         )
         self.assertIn("Опубликовать", check.text)
+        self.assertEqual(check.entities[-1].url, "https://example.org/a")
+        self.assertNotIn("https://example.org/b", [e.url for e in check.entities])
         button = check.reply_markup.inline_keyboard[0][0].callback_data
 
         with (
             patch.object(self.app, "rights", new=AsyncMock()) as rights,
+            patch.object(self.app, "username", new=AsyncMock(return_value="redaction")),
             patch.object(
                 self.bot,
                 "send_message",
@@ -194,6 +205,15 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             again = await self.feed(callback=button)
             self.assertIn("устарела", again.text)
             send.assert_awaited_once()
+            kwargs = send.await_args.kwargs
+            self.assertNotIn("reply_markup", kwargs)
+            self.assertTrue(check.text.endswith(kwargs["text"]))
+            self.assertEqual(len(self.channel_edits), 1)
+            self.assertEqual(self.channel_edits[0].message_id, 7)
+            self.assertEqual(self.channel_edits[0].text, kwargs["text"])
+            self.assertEqual(
+                self.channel_edits[0].entities[-1].url, "https://example.org/a"
+            )
             rights.assert_awaited_once_with(100, -1001111111111)
 
     async def test_single_panel_and_deferred_notification(self):
@@ -226,9 +246,22 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.feed("/start")
         await self.store.configure(100, self.cid, "topic", "Физика")
         j = await self.store.enqueue(100, self.cid)
-        j = await self.store.transition(j, "draft", text="Текст", photo="file-id")
+        j = await self.store.transition(
+            j,
+            "draft",
+            text="Текст",
+            photo="file-id",
+            username="redaction",
+            urls=["https://example.org/a"],
+        )
         await self.feed(callback=f"cover:{j.id}")
         self.assertIsInstance(self.sent[-1], SendPhoto)
+        self.assertTrue(
+            self.sent[-1].caption.endswith("Подписаться | Поделиться | Источник")
+        )
+        self.assertEqual(
+            self.sent[-1].caption_entities[-1].url, "https://example.org/a"
+        )
         self.assertIn(101, self.deleted)
         await self.feed(callback=f"job:{j.id}")
         self.assertIn(102, self.deleted)

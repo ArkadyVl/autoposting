@@ -4,32 +4,13 @@ import asyncio
 import logging
 
 from aiogram.enums import ChatMemberStatus, ChatType
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .db import Notice, now
 from .editorial import COLUMNS
+from .post import footer, preview, render_post
 from .screen import discard
 
 logger = logging.getLogger(__name__)
-
-
-def links(urls):
-    if not urls:
-        return None
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="🔗 Источник" if len(urls) == 1 else f"🔗 Источник {n}", url=u
-                )
-            ]
-            for n, u in enumerate(urls[:5], 1)
-        ]
-    )
-
-
-def fits(text, photo):
-    return 0 < len(text.encode("utf-16-le")) // 2 <= (1024 if photo else 4096)
 
 
 class Desk:
@@ -53,6 +34,10 @@ class Desk:
         await self.rights(owner, chat.id)
         return await self.store.connect(owner, chat.id, chat.title)
 
+    async def username(self, chat):
+        info = await self.bot.get_chat(chat)
+        return getattr(info, "username", None) or ""
+
     async def work(self):
         pair = await self.store.claim(self.allowed)
         if not pair:
@@ -68,6 +53,7 @@ class Desk:
                     job, "skipped", reason="Окно уже завершилось."
                 ), c
             await self.rights(c.owner, c.chat)
+            username = await self.username(c.chat)
             c.post_type = job.genre or c.post_type
             preferences = await self.store.feedback(c.owner, c.id)
             history = await self.store.history(c.id, posted=True)
@@ -86,8 +72,11 @@ class Desk:
             status = "draft" if result.status == "ok" else "review"
             reason = result.reason[:500]
             photo = ""
+            post = render_post(result.text, genre, urls, c.chat, username)
             if c.image != "none":
                 try:
+                    if len(post) > 1024:
+                        raise Notice("Подпись не помещается")
                     photo = c.photo
                     if c.image in ("article", "ai"):
                         media = (
@@ -102,7 +91,7 @@ class Desk:
                         )
                         photo = msg.photo[-1].file_id
                         await discard(self.bot, c.owner, msg.message_id)
-                    if not photo or not fits(result.text, photo):
+                    if not photo:
                         raise Notice("Нет подходящей обложки")
                 except Exception as exc:  # noqa: BLE001 - isolate external calls without logging secrets
                     logger.warning(
@@ -119,6 +108,7 @@ class Desk:
                 status,
                 text=result.text,
                 genre=genre,
+                username=username,
                 urls=urls,
                 reason=reason,
                 tokens=tokens,
@@ -158,44 +148,52 @@ class Desk:
                 "posted" if action == "confirmed" else "closed",
                 reason="Сверено вручную.",
             )
-        j, _ = await self.current(owner, jid, version, {"draft", "review"})
+        j, c = await self.current(owner, jid, version, {"draft", "review"})
         if action == "reject":
             return await self.store.transition(j, "rejected")
+        suffix, _ = footer(c.chat, j.username, j.urls).render()
+        text = text.strip().removesuffix("\n\n" + suffix).strip()
+        post = render_post(text, j.genre, j.urls, c.chat, j.username)
         if (
             action == "edit"
-            and len(text.strip()) <= 3000
-            and fits(text.strip(), j.photo)
+            and text
+            and len(text) <= 3000
+            and len(post) <= (1024 if j.photo else 4096)
         ):
             return await self.store.transition(
                 j,
                 "review",
                 original=j.original or j.text,
-                text=text.strip(),
+                text=text,
                 reason="Ручная правка. Проверь текст и источники.",
             )
         raise Notice(
-            "Пришли до 3000 знаков, с фото до 1024. Эмодзи могут занимать два знака."
+            "Пришли до 3000 знаков. С фото в 1024 знака должны поместиться текст и сноска. Эмодзи могут занимать два знака."
         )
 
     async def publish(self, owner, jid, version, *, auto=False):
         j, c = await self.current(
             owner, jid, version, {"draft"} if auto else {"draft", "review"}
         )
-        if not fits(j.text, j.photo):
-            raise Notice("Сократи текст перед публикацией.")
         await self.rights(owner, c.chat)
-        sending = await self.store.transition(j, "sending", auto=auto)
+        # A manual draft can outlive a channel rename or privacy change.
+        username = j.username if auto else await self.username(c.chat)
+        post = render_post(j.text, j.genre, j.urls, c.chat, username)
+        if not 0 < len(post) <= (1024 if j.photo else 4096):
+            raise Notice("Сократи текст перед публикацией. Оставь место для сноски.")
+        sending = await self.store.transition(
+            j, "sending", auto=auto, username=username
+        )
         try:
             if j.photo:
                 msg = await self.bot.send_photo(
-                    c.chat, j.photo, caption=j.text, reply_markup=links(j.urls)
+                    c.chat, j.photo, **post.as_caption_kwargs()
                 )
             else:
                 msg = await self.bot.send_message(
                     c.chat,
-                    j.text,
-                    reply_markup=links(j.urls),
                     disable_web_page_preview=True,
+                    **post.as_kwargs(),
                 )
         except Exception as exc:  # noqa: BLE001 - isolate external calls without logging secrets
             logger.warning(
@@ -206,4 +204,27 @@ class Desk:
                 "uncertain",
                 reason="Нет подтверждения Telegram. Проверь канал вручную.",
             )
-        return await self.store.transition(sending, "posted", message_id=msg.message_id)
+        # Persist delivery first. A failed link edit must never trigger a resend.
+        posted = await self.store.transition(
+            sending, "posted", message_id=msg.message_id
+        )
+        try:
+            final = preview(posted, c)
+            if posted.photo:
+                await self.bot.edit_message_caption(
+                    chat_id=c.chat,
+                    message_id=posted.message_id,
+                    **final.as_caption_kwargs(),
+                )
+            else:
+                await self.bot.edit_message_text(
+                    chat_id=c.chat,
+                    message_id=posted.message_id,
+                    disable_web_page_preview=True,
+                    **final.as_kwargs(),
+                )
+        except Exception as exc:  # noqa: BLE001 - delivery already confirmed
+            logger.warning(
+                "Share link update failed for job %s (%s)", jid, type(exc).__name__
+            )
+        return posted

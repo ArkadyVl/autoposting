@@ -11,12 +11,14 @@ from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
+from aiogram.utils.formatting import Text
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import menu
 from .db import OPTIONS, TEXT_FIELDS, Notice
 from .memory import RATINGS
 from .newsroom import gateway
+from .post import preview
 from .screen import discard, present
 from .stats import report
 
@@ -52,7 +54,7 @@ async def prompt(state, action, cid=0, **data):
     elif action == "add":
         text = "Добавь бота администратором с правом публикации. Пришли @имя, ID вида -100… или перешли пост из своего канала."
     elif action == "edit":
-        text = "Пришли новую версию поста целиком. Ссылки на источники останутся."
+        text = "Пришли новую версию текста без сноски. Бот добавит ссылки сам."
     elif action == "photo":
         text = "Пришли изображение как фото. Оно будет использоваться в следующих выпусках."
     else:
@@ -137,8 +139,9 @@ async def route(desk, state, uid, data):
     if action in ("job", "cover", "dislike", "vote"):
         j, c = await store.job(uid, key)
         if action == "cover" and j.photo:
+            post = preview(j, c)
             return (
-                f"🖼 {c.title} · #{j.id}",
+                post if 0 < len(post) <= 1024 else f"🖼 {c.title} · #{j.id}",
                 menu.keyboard([("🔙 К выпуску", f"job:{key}")]),
                 j.photo,
             )
@@ -157,7 +160,10 @@ async def route(desk, state, uid, data):
         if j.version != version:
             raise Notice("Кнопка устарела. Открой выпуск в меню.")
         if action == "confirm":
-            return f"Опубликовать в «{c.title}»?\n\n{j.text}", menu.keyboard(
+            question = Text(f"Опубликовать в «{c.title}»?\n\n", preview(j, c))
+            if len(question) > 4096:
+                raise Notice("Сократи текст перед публикацией.")
+            return question, menu.keyboard(
                 [("✅ Да, опубликовать", f"send:{key}:{version}")],
                 [("🔙 Вернуться", f"job:{key}")],
             )

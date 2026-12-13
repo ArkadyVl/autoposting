@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager, suppress
 
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import InlineKeyboardButton
+from aiogram.utils.formatting import Text
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 
@@ -65,6 +66,7 @@ async def exclusive(store, uid, bot_id):
 
 async def present(desk, uid, screen, *, source=None, waiting=False, notification=None):
     text, kb, *media = screen
+    content = text if isinstance(text, Text) else Text(text)
     bot = desk.bot
     async with exclusive(desk.store, uid, bot.id) as panel:
         if notification and panel.busy_until > now():
@@ -87,11 +89,11 @@ async def present(desk, uid, screen, *, source=None, waiting=False, notification
         if old and not media and not panel.photo and not notification:
             try:
                 await bot.edit_message_text(
-                    text,
                     chat_id=uid,
                     message_id=old,
                     reply_markup=kb,
                     disable_web_page_preview=True,
+                    **content.as_kwargs(),
                 )
                 panel.message = old
                 return
@@ -110,10 +112,15 @@ async def present(desk, uid, screen, *, source=None, waiting=False, notification
                 ):
                     raise
         if media:
-            msg = await bot.send_photo(uid, media[0], caption=text, reply_markup=kb)
+            msg = await bot.send_photo(
+                uid, media[0], reply_markup=kb, **content.as_caption_kwargs()
+            )
         else:
             msg = await bot.send_message(
-                uid, text, reply_markup=kb, disable_web_page_preview=True
+                uid,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+                **content.as_kwargs(),
             )
         panel.message = msg.message_id
         panel.photo = msg.message_id if media else None
