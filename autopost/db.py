@@ -21,7 +21,15 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from .contracts import Request
 from .memory import RATINGS, preferences, summarize
-from .schedule import GENRES, choose_genre, next_slot, parse_windows, window_at, zone
+from .schedule import (
+    GENRES,
+    ZoneError,
+    choose_genre,
+    next_slot,
+    parse_windows,
+    window_at,
+    zone,
+)
 
 
 def now():
@@ -428,7 +436,8 @@ class Store:
         for row in due:
             try:
                 await self.enqueue(*row)
-            except Notice:
+            except (Notice, ZoneError):
+                # Leave this window untouched and keep processing other channels.
                 continue
         async with self.session.begin() as s:
             jid = await s.scalar(

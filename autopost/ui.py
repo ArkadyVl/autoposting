@@ -1,7 +1,9 @@
 """Inline navigation. The FSM stores only the field awaiting input."""
 
+import logging
 import os
 import re
+import traceback
 from contextlib import suppress
 
 from aiogram import F, Router
@@ -17,6 +19,29 @@ from .memory import RATINGS
 from .newsroom import gateway
 from .screen import discard, present
 from .stats import report
+
+log = logging.getLogger(__name__)
+
+
+def menu_error(data, exc):
+    """Log the handler and code location without SQL, credentials or user input."""
+    action = data.partition(":")[0]
+    if not re.fullmatch("[a-z]{1,16}", action):
+        action = "unknown"
+    frame = traceback.extract_tb(exc.__traceback__)[-1]
+    code = f"{action}/{type(exc).__name__}"
+    log.warning("Menu error %s in %s:%d", code, frame.name, frame.lineno)
+    if isinstance(exc, SQLAlchemyError):
+        hint = "Не удалось обратиться к базе. Проверь подключение и журнал бота."
+    elif isinstance(exc, TelegramAPIError):
+        hint = "Telegram не подтвердил действие. Проверь доступ к каналу."
+    elif isinstance(exc, (IndexError, KeyError)):
+        hint = "Кнопка или настройка устарела. Открой меню заново через /start."
+    else:
+        hint = "Не удалось прочитать параметры меню. Открой его заново через /start."
+    if action in ("send", "new"):
+        hint += " Проверь историю перед повтором."
+    return f"⚠️ {hint}\nКод ошибки — {code}", menu.keyboard([("🔙 Мои каналы", "home")])
 
 
 async def prompt(state, action, cid=0, **data):
@@ -274,11 +299,14 @@ def router(desk):
             screen = await route(desk, state, uid, q.data)
         except Notice as err:
             screen = (f"⚠️ {err}", menu.keyboard([("🔙 Мои каналы", "home")]))
-        except (TelegramAPIError, SQLAlchemyError, ValueError, KeyError, IndexError):
-            screen = (
-                "⚠️ Не удалось обновить меню. Проверь историю.",
-                menu.keyboard([("🔙 Мои каналы", "home")]),
-            )
+        except (
+            TelegramAPIError,
+            SQLAlchemyError,
+            ValueError,
+            KeyError,
+            IndexError,
+        ) as err:
+            screen = menu_error(q.data, err)
         await present(
             desk,
             uid,

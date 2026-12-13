@@ -4,7 +4,7 @@ import itertools
 import random
 import re
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .core import TYPES
@@ -29,11 +29,23 @@ def choose_genre(mode, recent):
     return random.choices(list(weights), weights=list(weights.values()))[0]
 
 
+class ZoneError(ValueError):
+    """A configured time zone cannot be used for scheduling."""
+
+
 def zone(name):
+    if name == "UTC":
+        return UTC
     try:
         return ZoneInfo(name)
     except (ValueError, ZoneInfoNotFoundError):
-        raise ValueError("Неизвестный часовой пояс. Пример — Europe/Moscow.") from None
+        try:
+            ZoneInfo("UTC")
+        except ZoneInfoNotFoundError:
+            raise ZoneError(
+                "На сервере нет базы часовых поясов. Установи tzdata и перезапусти бота."
+            ) from None
+        raise ZoneError("Неизвестный часовой пояс. Пример — Europe/Moscow.") from None
 
 
 @dataclass(frozen=True)

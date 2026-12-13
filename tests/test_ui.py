@@ -4,6 +4,7 @@ import unittest
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from zoneinfo import ZoneInfoNotFoundError
 
 from aiogram import Bot, Dispatcher
 from aiogram.methods import DeleteMessage, EditMessageText, SendMessage, SendPhoto
@@ -272,3 +273,48 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             callback=memory.reply_markup.inline_keyboard[0][0].callback_data
         )
         self.assertEqual(full.text, archive[0].text)
+
+    async def test_open_scheduled_channel_without_tzdata(self):
+        await self.store.configure(100, self.cid, "topic", "Физика")
+        await self.store.configure(100, self.cid, "interval", 6)
+        with patch("autopost.schedule.ZoneInfo", side_effect=ZoneInfoNotFoundError):
+            home = await self.feed("/start")
+            view = await self.feed(
+                callback=home.reply_markup.inline_keyboard[0][0].callback_data
+            )
+            self.assertIn("Редакция", view.text)
+            self.assertIn("Следующий запуск", view.text)
+            self.assertIn("UTC", view.text)
+            self.assertNotIn("⚠️", view.text)
+            await self.feed(callback=f"new:{self.cid}")
+            job = (await self.store.history(self.cid))[0]
+            for callback in (
+                f"schedule:{self.cid}",
+                f"history:{self.cid}",
+                f"job:{job.id}",
+            ):
+                screen = await self.feed(callback=callback)
+                self.assertIn("UTC", screen.text)
+
+    async def test_display_fallback_does_not_move_schedule(self):
+        await self.store.configure(100, self.cid, "topic", "Физика")
+        await self.store.configure(100, self.cid, "zone", "Europe/Moscow")
+        await self.store.configure(100, self.cid, "windows", "08:00-10:00")
+        before = await self.store.channel(100, self.cid)
+        with patch("autopost.schedule.ZoneInfo", side_effect=ZoneInfoNotFoundError):
+            view = await self.feed(callback=f"channel:{self.cid}")
+            self.assertIn("UTC", view.text)
+            self.assertIn("tzdata", view.text)
+            with patch("autopost.db.now", return_value=before.due):
+                self.assertIsNone(await self.store.claim({100}))
+        after = await self.store.channel(100, self.cid)
+        self.assertEqual((after.zone, after.due), (before.zone, before.due))
+
+    async def test_safe_callback_error(self):
+        with (
+            patch("autopost.menu.channel", side_effect=KeyError("private")),
+            self.assertLogs("autopost.ui") as logs,
+        ):
+            view = await self.feed(callback=f"channel:{self.cid}")
+        self.assertIn("channel/KeyError", view.text)
+        self.assertNotIn("private", view.text + str(logs.output))

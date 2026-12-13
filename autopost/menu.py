@@ -8,7 +8,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from .db import OPTIONS
 from .desk import links
 from .memory import RATINGS, Memory
-from .schedule import zone
+from .schedule import ZoneError, zone
 
 LABELS = {
     "topic": "🎯 Тематика канала",
@@ -102,8 +102,16 @@ def value_label(field, value):
     return str(value).capitalize()
 
 
-def date(stamp, timezone="UTC"):
-    return datetime.fromtimestamp(stamp, zone(timezone)).strftime("%d.%m %H:%M")
+def clock(name):
+    # Display fallback only. Never change the zone used to schedule a post.
+    try:
+        return zone(name), name
+    except ZoneError as err:
+        return zone("UTC"), f"UTC ⚠️ Пояс {name} недоступен. {err}"
+
+
+def date(stamp, tz):
+    return datetime.fromtimestamp(stamp, tz).strftime("%d.%m %H:%M")
 
 
 async def home(store, owner, page=0):
@@ -146,7 +154,8 @@ async def channel(store, owner, cid):
         f"🚀 {value_label('auto', c.auto)}\n🕒 Расписание · {value_label('interval', c.interval)}"
     )
     if c.due:
-        text += f"\nСледующий запуск {date(c.due, c.zone)} · {c.zone}"
+        tz, label = clock(c.zone)
+        text += f"\nСледующий запуск {date(c.due, tz)} · {label}"
     if active:
         text += "\nПока выпуск открыт, следующие запуски пропускаются."
         top = (f"{STATUS[active.status]}  #{active.id}", f"job:{active.id}")
@@ -195,13 +204,14 @@ def section(c, action):
             fields(cid, "personal"),
         ]
     else:
+        tz, label = clock(c.zone)
         text = (
-            f"🕒 Расписание  •  {c.title}\n\n{value_label('interval', c.interval)} · {c.zone}\n"
+            f"🕒 Расписание  •  {c.title}\n\n{value_label('interval', c.interval)} · {label}\n"
             f"Окна ({c.days})\n{c.windows or 'Пока нет окон'}\n\n"
             "Окна и фиксированный интервал заменяют друг друга. Дни недели действуют только для окон."
         )
         if c.due:
-            text += f"\nСледующий запуск {date(c.due, c.zone)}"
+            text += f"\nСледующий запуск {date(c.due, tz)}"
         rows = [
             fields(cid, "windows"),
             fields(cid, "zone", "days"),
@@ -262,13 +272,14 @@ def memory_screen(c, history, page):
 
 
 def history_screen(c, jobs):
+    tz, timezone = clock(c.zone)
     rows = []
     for j in jobs:
         label = STATUS[j.status]
         if j.status == "skipped":
             label = "⏭️ " + j.reason.partition(".")[0][:28]
-        rows.append([(f"{label} · #{j.id} · {date(j.changed, c.zone)}", f"job:{j.id}")])
-    return f"📜 {c.title}\nПоследние выпуски · {c.zone}", keyboard(
+        rows.append([(f"{label} · #{j.id} · {date(j.changed, tz)}", f"job:{j.id}")])
+    return f"📜 {c.title}\nПоследние выпуски · {timezone}", keyboard(
         [("🧠 Память канала", f"memory:{c.id}:0")], *rows, back(c.id)
     )
 
@@ -286,6 +297,7 @@ def rating_screen(j):
 
 
 def job_screen(j, c):
+    tz, timezone = clock(c.zone)
     token = f"{j.id}:{j.version}"
     rows = []
     if j.status in ("draft", "review"):
@@ -306,7 +318,7 @@ def job_screen(j, c):
         rows.append(
             [("👍 Нравится", f"vote:{j.id}:0"), ("👎 Не нравится", f"dislike:{j.id}")]
         )
-    info = f"{STATUS[j.status]}  #{j.id}  •  {c.title}\n{date(j.changed, c.zone)} {c.zone} · {j.tokens} токенов"
+    info = f"{STATUS[j.status]}  #{j.id}  •  {c.title}\n{date(j.changed, tz)} {timezone} · {j.tokens} токенов"
     if j.genre:
         info += "\n📚 " + j.genre.capitalize()
     if j.rating:
