@@ -154,3 +154,35 @@ class DeskTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("Телескоп", body)
         self.assertTrue(photo.startswith("https"))
+
+    async def test_restore_after_restart(self):
+        await self.store.enqueue(1, self.cid)
+        await self.store.engine.dispose()
+        await self.store.init()
+        j, _ = await self.app.work()
+        self.assertEqual(j.status, "draft")
+        with patch("autopost.db.now", return_value=1):
+            await self.store.transition(j, "sending")
+        self.assertIsNone(await self.app.work())
+        j, _ = await self.store.job(1, j.id)
+        self.assertEqual(j.status, "uncertain")
+        self.bot.send_message.assert_not_called()
+
+    async def test_skip_releases_slot(self):
+        self.news.write.return_value = (
+            Result(status="no_content", reason="Нет новостей"),
+            [],
+            0,
+            "",
+        )
+        self.assertEqual((await self.manual()).status, "skipped")
+        self.assertEqual((await self.manual()).status, "skipped")
+
+    async def test_cover_missing_pauses_auto(self):
+        await self.set_field("image", "article")
+        await self.scheduled()
+        j, _ = await self.app.work()
+        self.assertEqual(j.status, "review")
+        self.assertIn("Обложка", j.reason)
+        self.bot.send_message.assert_not_called()
+        self.bot.send_photo.assert_not_called()

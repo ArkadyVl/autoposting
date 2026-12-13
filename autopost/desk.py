@@ -146,14 +146,20 @@ class Desk:
         j, _ = await self.current(owner, jid, version, {"draft", "review"})
         if action == "reject":
             return await self.store.transition(j, "rejected")
-        if action == "edit" and fits(text.strip(), j.photo):
+        if (
+            action == "edit"
+            and len(text.strip()) <= 3000
+            and fits(text.strip(), j.photo)
+        ):
             return await self.store.transition(
                 j,
                 "review",
                 text=text.strip(),
                 reason="Ручная правка. Проверь текст и источники.",
             )
-        raise Notice("Проверь длину текста и подписи к фото.")
+        raise Notice(
+            "Пришли до 3000 знаков, с фото до 1024. Эмодзи могут занимать два знака."
+        )
 
     async def publish(self, owner, jid, version, *, auto=False):
         j, c = await self.current(
