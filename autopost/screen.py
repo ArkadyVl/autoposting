@@ -1,11 +1,18 @@
 """One private menu per bot and user, including when polling and worker run separately."""
 
 import asyncio
+import logging
 import time
 from collections import defaultdict
 from contextlib import asynccontextmanager, suppress
 
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
 from aiogram.types import InlineKeyboardButton
 from aiogram.utils.formatting import Text
 from sqlalchemy import update
@@ -13,12 +20,15 @@ from sqlalchemy.exc import IntegrityError
 
 from .db import Panel, now
 
+log = logging.getLogger(__name__)
+TRANSIENT = (TelegramNetworkError, TelegramServerError, TimeoutError)
+
 
 async def discard(bot, uid, message_id):
     # Telegram may no longer allow deletion (for example after 48 hours).
     if message_id:
-        with suppress(TelegramAPIError):
-            await bot.delete_message(uid, message_id)
+        with suppress(TelegramAPIError, TimeoutError):
+            await bot.delete_message(uid, message_id, request_timeout=2)
 
 
 class LocalPanels:
@@ -90,6 +100,48 @@ async def exclusive(store, uid, bot_id):
             )
 
 
+async def edit_menu(bot, **kwargs):
+    """Replay only the identical edit. False means the old message cannot be edited."""
+    for attempt in range(2):
+        try:
+            await bot.edit_message_text(**kwargs, request_timeout=2)
+            return True
+        except TelegramBadRequest as err:
+            reason = err.message.lower()
+            if "message is not modified" in reason:
+                # The first edit may have succeeded before we lost the response.
+                return True
+            if any(
+                marker in reason
+                for marker in (
+                    "message to edit not found",
+                    "message can't be edited",
+                    "there is no text",
+                    "message_id_invalid",
+                )
+            ):
+                return False
+            raise
+        except TRANSIENT:
+            if attempt:
+                raise
+            await asyncio.sleep(0.2)
+
+
+async def deliver_menu(bot, uid, content, kb, media, editable):
+    if media:
+        msg = await bot.send_photo(
+            uid, media[0], reply_markup=kb, **content.as_caption_kwargs()
+        )
+    else:
+        kwargs = content.as_kwargs()
+        kwargs.update(chat_id=uid, reply_markup=kb, disable_web_page_preview=True)
+        if editable and await edit_menu(bot, message_id=editable, **kwargs):
+            return editable
+        msg = await bot.send_message(**kwargs)
+    return msg.message_id
+
+
 async def present(
     desk, uid, screen, *, source=None, waiting=False, notification=None, timing=None
 ):
@@ -103,57 +155,34 @@ async def present(
         if notification and panel.busy_until > now():
             panel.pending = notification
             return
-        if panel.pending and kb and not waiting:
-            if not notification:
-                kb.inline_keyboard.append(
-                    [
-                        InlineKeyboardButton(
-                            text="🔔 Новый выпуск", callback_data=f"job:{panel.pending}"
-                        )
-                    ]
-                )
-            panel.pending = None
+        if panel.pending and kb and not waiting and not notification:
+            kb.inline_keyboard.append(
+                [
+                    InlineKeyboardButton(
+                        text="🔔 Новый выпуск", callback_data=f"job:{panel.pending}"
+                    )
+                ]
+            )
         panel.busy_until = now() + 3600 if waiting else 0
         old = panel.message or source
         if source and source != old:
             await discard(bot, uid, source)
-        if old and not media and not panel.photo and not notification:
-            try:
-                await bot.edit_message_text(
-                    chat_id=uid,
-                    message_id=old,
-                    reply_markup=kb,
-                    disable_web_page_preview=True,
-                    **content.as_kwargs(),
-                )
-                panel.message = old
-                return
-            except TelegramBadRequest as err:
-                if "message is not modified" in err.message:
-                    panel.message = old
-                    return
-                if not any(
-                    reason in err.message.lower()
-                    for reason in (
-                        "message to edit not found",
-                        "message can't be edited",
-                        "there is no text",
-                        "message_id_invalid",
-                    )
-                ):
-                    raise
-        if media:
-            msg = await bot.send_photo(
-                uid, media[0], reply_markup=kb, **content.as_caption_kwargs()
+        editable = old if not panel.photo and not notification else None
+        try:
+            message_id = await deliver_menu(bot, uid, content, kb, media, editable)
+        except (*TRANSIENT, TelegramRetryAfter) as err:
+            # A send may already have reached Telegram. Never repeat it or the action.
+            if notification:
+                panel.pending = notification
+            log.warning(
+                "Telegram не подтвердил обновление меню (%s). "
+                "После восстановления связи проверь состояние через /start.",
+                type(err).__name__,
             )
-        else:
-            msg = await bot.send_message(
-                uid,
-                reply_markup=kb,
-                disable_web_page_preview=True,
-                **content.as_kwargs(),
-            )
-        panel.message = msg.message_id
-        panel.photo = msg.message_id if media else None
+            return
+        if kb and not waiting:
+            panel.pending = None
+        panel.message = message_id
+        panel.photo = message_id if media else None
         if old != panel.message:
             await discard(bot, uid, old)

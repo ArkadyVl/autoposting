@@ -20,6 +20,6 @@ async def run_worker(desk):
 
 
 if __name__ == "__main__":
-    from .bot import serve
+    from .bot import run
 
-    asyncio.run(serve("worker"))
+    run("worker")

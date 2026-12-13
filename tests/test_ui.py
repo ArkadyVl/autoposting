@@ -9,6 +9,11 @@ from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfoNotFoundError
 
 from aiogram import Bot, Dispatcher
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+)
 from aiogram.methods import (
     AnswerCallbackQuery,
     DeleteMessage,
@@ -58,7 +63,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.dp.include_router(router(self.app))
         self.cid = (await self.store.connect(100, -1001111111111, "Редакция")).id
 
-    async def feed(self, text=None, callback=None, uid=100):
+    async def feed(self, text=None, callback=None, uid=100, *, views=1):
         user = {"id": uid, "is_bot": False, "first_name": "Demo"}
         msg = {
             "message_id": self.last_id if callback else 900 + len(self.sent),
@@ -84,8 +89,8 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.dp.feed_update(
             self.bot, Update.model_validate({"update_id": 1000, **event})
         )
-        self.assertEqual(len(self.sent), count + 1)
-        return self.sent[-1]
+        self.assertEqual(len(self.sent), count + views)
+        return self.sent[-1] if views else None
 
     async def test_warm_navigation_reads_only_current_overview(self):
         await self.feed("/start")
@@ -408,9 +413,89 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("19:00-20:30 микс", view.text)
         self.assertIn("По окнам", view.text)
 
-    async def test_menu_missing(self):
-        from aiogram.exceptions import TelegramBadRequest
+    async def test_lost_edit_reply_retries_only_the_same_menu(self):
+        await self.store.configure(100, self.cid, "topic", "Роботы")
+        await self.feed("/start")
+        method = EditMessageText(text="x")
+        with (
+            patch.object(self.store, "enqueue", wraps=self.store.enqueue) as enqueue,
+            patch.object(
+                self.bot,
+                "edit_message_text",
+                side_effect=[
+                    TelegramNetworkError(method, "ClientOSError"),
+                    TelegramBadRequest(method, "Bad Request: message is not modified"),
+                ],
+            ) as edit,
+        ):
+            await self.feed(callback=f"new:{self.cid}", views=0)
+        enqueue.assert_awaited_once()
+        self.assertEqual(edit.await_count, 2)
+        self.assertEqual(*edit.await_args_list)
+        self.assertEqual(edit.await_args.kwargs["message_id"], 101)
+        self.assertEqual(self.last_id, 101)
+        self.assertNotIn(101, self.deleted)
+        screen = await self.feed(callback=f"channel:{self.cid}")
+        self.assertIn("В очереди", screen.reply_markup.inline_keyboard[0][0].text)
 
+    async def test_disconnected_menu_preserves_panel_and_pending_notification(self):
+        from autopost.screen import exclusive, present
+
+        await self.feed("/start")
+        self.app.panel = exclusive
+        await self.feed(callback=f"field:{self.cid}:topic")
+        await present(self.app, 100, ("Выпуск", None), notification=44)
+        with (
+            patch.object(
+                self.bot,
+                "edit_message_text",
+                side_effect=TelegramNetworkError(EditMessageText(text="x"), "private"),
+            ) as edit,
+            self.assertLogs("autopost.screen", level="WARNING") as logs,
+        ):
+            await self.feed(callback=f"channel:{self.cid}", views=0)
+        self.assertEqual(edit.await_count, 2)
+        self.assertNotIn("private", str(logs.output))
+        screen = await self.feed("/start")
+        self.assertIsInstance(screen, EditMessageText)
+        self.assertEqual(screen.message_id, 101)
+        self.assertEqual(
+            screen.reply_markup.inline_keyboard[-1][0].callback_data, "job:44"
+        )
+
+    async def test_ambiguous_notification_send_is_not_replayed(self):
+        from autopost.screen import present
+
+        await self.feed("/start")
+        with (
+            patch.object(self.bot, "send_message", side_effect=TimeoutError()) as send,
+            self.assertLogs("autopost.screen", level="WARNING"),
+        ):
+            await present(self.app, 100, ("Выпуск", None), notification=15)
+        send.assert_awaited_once()
+        self.assertNotIn(101, self.deleted)
+        screen = await self.feed("/start")
+        self.assertEqual(screen.message_id, 101)
+        self.assertEqual(
+            screen.reply_markup.inline_keyboard[-1][0].callback_data, "job:15"
+        )
+
+    async def test_menu_does_not_retry_rate_limited_edit(self):
+        await self.feed("/start")
+        with (
+            patch.object(
+                self.bot,
+                "edit_message_text",
+                side_effect=TelegramRetryAfter(
+                    EditMessageText(text="x"), "wait", retry_after=12
+                ),
+            ) as edit,
+            self.assertLogs("autopost.screen", level="WARNING"),
+        ):
+            await self.feed(callback="home", views=0)
+        edit.assert_awaited_once()
+
+    async def test_menu_missing(self):
         await self.feed("/start")
         with patch.object(
             self.bot,
