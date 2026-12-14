@@ -96,6 +96,22 @@ class DeskTest(unittest.IsolatedAsyncioTestCase):
         last = (await self.store.history(self.cid, posted=True))[0]
         self.assertEqual((last.message_id, last.text), (15, "Новая версия"))
 
+    async def test_fallback_is_counted_by_the_genre_that_was_published(self):
+        await self.set_field("post_type", "микс")
+        await self.set_field("mix_weights", "новость 60, мнение 40")
+        await self.set_field("fallback", "мнение")
+        self.news.write.return_value = (
+            Result(status="ok", text="Колонка", genre="мнение"),
+            [],
+            100,
+            "",
+        )
+        j = await self.manual()
+        self.assertEqual(self.news.write.await_args.args[0].post_type, "новость")
+        self.assertEqual(j.genre, "мнение")
+        await self.app.publish(1, j.id, j.version)
+        self.assertEqual((await self.store.enqueue(1, self.cid)).genre, "новость")
+
     async def test_scheduled(self):
         await self.scheduled()
         await asyncio.gather(self.app.work(), self.app.work())
@@ -105,7 +121,7 @@ class DeskTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("reply_markup", sent)
         self.assertTrue(sent["disable_web_page_preview"])
         self.assertEqual(
-            sent["text"], "📰 Текст поста\n\nПодписаться | Поделиться | Источник"
+            sent["text"], "Текст поста\n\nПодписаться | Поделиться | Источник"
         )
         edited = self.bot.edit_message_text.await_args.kwargs
         self.assertEqual(edited["message_id"], 15)

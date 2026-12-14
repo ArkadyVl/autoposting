@@ -6,7 +6,6 @@ import logging
 from aiogram.enums import ChatMemberStatus, ChatType
 
 from .db import Notice, now
-from .editorial import COLUMNS
 from .post import footer, preview, render_post
 from .screen import LocalPanels, discard, exclusive
 
@@ -67,15 +66,11 @@ class Desk:
                 return await self.store.transition(
                     job, status, reason=result.reason[:500], tokens=tokens
                 ), c
-            genre = c.post_type
-            if not urls and genre not in COLUMNS and c.fallback in COLUMNS:
-                genre = c.fallback
+            genre = result.genre or c.post_type
             status = "draft" if result.status == "ok" else "review"
             reason = result.reason[:500]
             photo = ""
-            post = render_post(
-                result.text, genre, urls, c.chat, username, preset=job.author_preset
-            )
+            post = render_post(result.text, urls, c.chat, username)
             if c.image != "none":
                 try:
                     if len(post) > 1024:

@@ -188,6 +188,40 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         screen = await self.feed(callback=f"new:{self.cid}")
         self.assertIn("В очереди", screen.reply_markup.inline_keyboard[0][0].text)
 
+    async def test_mix_settings_and_published_genre_correction(self):
+        def find(screen, title):
+            return next(
+                b.callback_data
+                for row in screen.reply_markup.inline_keyboard
+                for b in row
+                if title in b.text
+            )
+
+        await self.store.configure(100, self.cid, "topic", "Космос")
+        await self.feed("/start")
+        types = await self.feed(callback=f"field:{self.cid}:post_type")
+        view = await self.feed(callback=find(types, "Пропорции микса"))
+        self.assertIn("мнение 45%", view.text)
+        invalid = await self.feed("юмор 99")
+        self.assertIn("100%", invalid.text)
+        types = await self.feed("юмор 70%\nновость 30%")
+        self.assertIn("юмор 70%", types.text)
+        await self.feed(callback=find(types, "Микс"))
+        j = await self.store.enqueue(100, self.cid)
+        self.assertEqual(j.genre, "юмор")
+        await self.store.transition(j, "posted", text="Новое открытие")
+        history = await self.feed(callback=f"history:{self.cid}")
+        card = await self.feed(callback=find(history, "Юмор"))
+        genres = await self.feed(callback=find(card, "Уточнить жанр"))
+        await self.feed(callback=find(genres, "Новость"))
+        stats = await self.feed(callback=f"stats:{self.cid}")
+        self.assertIn("Новость · 1 · 100.0% · 30%", stats.text)
+        self.assertIn("«юмор»", stats.text)
+        self.assertFalse(self.channel_edits)
+        await self.feed(callback=find(stats, "Пропорции микса"))
+        await self.feed("-")
+        self.assertEqual((await self.store.channel(100, self.cid)).mix_weights, {})
+
     async def test_author_preset_is_reversible_and_channel_scoped(self):
         other = await self.store.connect(100, -1002222222222, "Другой канал")
         settings = {
@@ -533,6 +567,18 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         archive = await self.store.history(self.cid, posted=True)
         self.assertEqual(len(archive), 36)
         history = await self.feed(callback=f"history:{self.cid}")
+        older = await self.feed(
+            callback=history.reply_markup.inline_keyboard[-2][0].callback_data
+        )
+        self.assertIn("стр. 2", older.text)
+        self.assertNotEqual(
+            older.reply_markup.inline_keyboard[1][0].callback_data,
+            history.reply_markup.inline_keyboard[1][0].callback_data,
+        )
+        history = await self.feed(
+            callback=older.reply_markup.inline_keyboard[-2][0].callback_data
+        )
+        self.assertIn("стр. 1", history.text)
         memory = await self.feed(
             callback=history.reply_markup.inline_keyboard[0][0].callback_data
         )

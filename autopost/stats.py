@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from sqlalchemy import func, select
 
 from .db import Channel, Job, Store
+from .schedule import MIX, choose_genre
 
 
 async def totals(store, owner=None, channel=None):
@@ -30,12 +31,16 @@ async def totals(store, owner=None, channel=None):
         if rating:
             ratings[rating] += count
         if status == "posted":
-            genres[genre or "ранние выпуски"] += count
+            genres[genre or "без жанра"] += count
         tokens += used
     return states, ratings, genres, tokens
 
 
 async def report(store, owner=None, channel=None):
+    targets = {}
+    if channel is not None:
+        settings = await store.channel(owner, channel)
+        targets = settings.mix_weights or MIX
     states, ratings, genres, tokens = await totals(store, owner, channel)
     lines = [
         "📊 Статистика за всё время",
@@ -49,9 +54,16 @@ async def report(store, owner=None, channel=None):
         f"💬 Оценки ({ratings.total()})",
     ]
     lines.extend(f"{reason.capitalize()} — {n}" for reason, n in ratings.most_common())
-    if genres:
-        lines.append("\n📚 Жанры публикаций")
-        lines.extend(f"{genre.capitalize()} — {n}" for genre, n in genres.most_common())
+    if genres or targets:
+        lines.append("\n📚 Жанры · постов · доля" + (" · цель" if targets else ""))
+        for genre in dict.fromkeys([*targets, *genres]):
+            count = genres[genre]
+            share = 100 * count / states["posted"] if states["posted"] else 0
+            goal = f" · {targets.get(genre, 0)}%" if targets else ""
+            lines.append(f"{genre.capitalize()} · {count} · {share:.1f}%{goal}")
+    if targets:
+        next_genre = choose_genre("микс", genres, targets)
+        lines.append(f"\n🎚️ Сейчас микс выбрал бы «{next_genre}».")
     return "\n".join(lines)
 
 

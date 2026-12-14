@@ -6,26 +6,6 @@ from urllib.parse import urlencode, urlsplit
 
 from aiogram.utils.formatting import Text, TextLink, as_list
 
-from .presets import LIVE_BLOG, STANDARD
-
-GENRE_ICON = {
-    "новость": "📰",
-    "юмор": "😂",
-    "сатира": "🎭",
-    "совет": "💡",
-    "интересный факт": "🔍",
-    "разбор": "🧐",
-    "дайджест": "🗂️",
-    "миф или правда": "⚖️",
-    "прогноз": "🔮",
-    "мнение": "💭",
-    "контраргумент": "🔥",
-    "микс": "🎲",
-    "пропустить": "⏭️",
-}
-
-EMOJI = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]")
-
 
 def articles(urls):
     """Use only the URLs saved from verified citations, in citation order."""
@@ -70,23 +50,19 @@ def footer(chat, username, urls, message_id=None):
     return as_list(*parts, sep=" | ")
 
 
-def render_post(text, genre, urls, chat, username, message_id=None, *, preset=STANDARD):
+def render_post(text, urls, chat, username, message_id=None):
     if not text.strip():
         return Text()
-    if preset != LIVE_BLOG and not EMOJI.search(text):
-        text = f"{GENRE_ICON.get(genre, '📝')} {text}"
     return Text(text, "\n\n", footer(chat, username, urls, message_id))
 
 
 def preview(job, channel, *, text=None, username=None):
     return render_post(
         job.text if text is None else text,
-        job.genre,
         job.urls,
         channel.chat,
         job.username if username is None else username,
         job.message_id,
-        preset=job.author_preset,
     )
 
 

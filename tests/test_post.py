@@ -18,11 +18,9 @@ def links(text, entities):
 
 class PostTest(unittest.TestCase):
     def test_exact_link_offsets_and_plain_text(self):
-        body = "👩‍💻 Бюджет < 100 ₽ & ставка > 5%.\n\nТекст *без* HTML."
+        body = "Бюджет 👩‍💻 < 100 ₽ & ставка > 5%.\n\nТекст *без* HTML."
         url = "https://example.org/article?a=1&b=2"
-        post = render_post(
-            body, "разбор", [url, "https://example.org/b"], CHAT, "example", 42
-        )
+        post = render_post(body, [url, "https://example.org/b"], CHAT, "example", 42)
         text, entities = post.render()
         self.assertEqual(text, body + "\n\nПодписаться | Поделиться | Источник")
         self.assertEqual(len(entities), 3)
@@ -34,15 +32,13 @@ class PostTest(unittest.TestCase):
         self.assertEqual(parse_qs(share.query), {"url": ["https://t.me/example/42"]})
 
     def test_column_has_no_fake_source(self):
-        text, entities = render_post(
-            "Мой взгляд", "мнение", [], CHAT, "example"
-        ).render()
-        self.assertEqual(text, "💭 Мой взгляд\n\nПодписаться | Поделиться")
+        text, entities = render_post("Мой взгляд", [], CHAT, "example").render()
+        self.assertEqual(text, "Мой взгляд\n\nПодписаться | Поделиться")
         self.assertEqual(len(entities), 2)
 
     def test_private_post_does_not_expose_invites(self):
         with patch.dict(os.environ, {}, clear=True):
-            post = render_post("Текст", "разбор", ["javascript:bad"], CHAT, "", 42)
+            post = render_post("Текст", ["javascript:bad"], CHAT, "", 42)
             targets = links(*post.render())
         self.assertEqual(list(targets), ["Поделиться"])
         self.assertEqual(
@@ -55,9 +51,9 @@ class PostTest(unittest.TestCase):
         with patch.dict(
             os.environ, {"CHANNEL_INVITE_1001234567890": invite}, clear=True
         ):
-            post = render_post("Текст", "совет", [], CHAT, "", 15)
+            post = render_post("Текст", [], CHAT, "", 15)
             targets = links(*post.render())
             self.assertEqual(targets["Подписаться"], invite)
             self.assertNotIn("example", targets["Поделиться"])
-            other = render_post("Текст", "совет", [], CHAT + 1, "", 15)
+            other = render_post("Текст", [], CHAT + 1, "", 15)
             self.assertNotIn("Подписаться", links(*other.render()))

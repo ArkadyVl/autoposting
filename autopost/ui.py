@@ -17,6 +17,7 @@ from aiogram.utils.formatting import Text
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import menu
+from .core import TYPES
 from .db import OPTIONS, TEXT_FIELDS, Notice
 from .memory import RATINGS
 from .newsroom import gateway
@@ -68,6 +69,7 @@ async def prompt(state, action, cid=0, **data):
             text += "\nОтправь «-», чтобы очистить пример."
     tips = {
         "topic": "Ключевые слова для поиска. Например, экономика, налоги, ставки и банки.",
+        "mix_weights": "Пришли целые проценты одним сообщением, в сумме 100%. Например\nюмор 40\nновость 35\nмнение 25\n\nПропущенные жанры получат 0%. Для сброса отправь «-». Чтобы применить пропорции, выбери тип «Микс» в канале или окне расписания.",
         "zone": "Пришли название из базы IANA, например Europe/Moscow или Asia/Yekaterinburg.",
         "windows": "Замени расписание одним сообщением. От 1 до 12 окон, минимум 10 минут. Жанр можно пропустить. Пример\n08:00-10:00 новость\n13:00-15:00 мнение\n19:00-21:00 микс",
         "voice": "Опиши характер и манеру речи автора. Пример — спокойный скептик, ценит конкретику и самоиронию.",
@@ -130,10 +132,9 @@ async def route(desk, state, uid, data):
         return await prompt(state, "add")
     if action == "stats":
         cid = int(parts[0]) if parts else None
-        if cid:
-            await store.channel(uid, cid)
         return await report(store, uid, cid), menu.keyboard(
-            menu.back(cid) if cid else [("🔙 Мои каналы", "home")]
+            menu.fields(cid, "mix_weights") if cid else [],
+            menu.back(cid) if cid else [("🔙 Мои каналы", "home")],
         )
     if action in JOB_ACTIONS:
         return await job_action(desk, state, uid, action, parts)
@@ -142,6 +143,7 @@ async def route(desk, state, uid, data):
 
 JOB_ACTIONS = {
     "read",
+    "genre",
     "job",
     "cover",
     "dislike",
@@ -186,6 +188,13 @@ async def job_action(desk, state, uid, action, parts):
     version = int(parts[1])
     if j.version != version:
         raise Notice("Кнопка устарела. Открой выпуск в меню.")
+    if action == "genre":
+        if j.status != "posted":
+            raise Notice("Уточнить жанр можно после публикации.")
+        if len(parts) == 2:
+            return menu.genre_screen(j)
+        genre = tuple(TYPES)[int(parts[2])]
+        return menu.job_screen(await store.relabel(uid, key, version, genre), c)
     if action == "confirm":
         question = Text(f"Опубликовать в «{c.title}»?\n\n", preview(j, c))
         if len(question) > 4096:
@@ -224,8 +233,9 @@ async def channel_action(desk, state, uid, action, parts):
     if action == "field":
         field = parts[1]
         if field in TEXT_FIELDS:
+            current = menu.mix_lines(c) if field == "mix_weights" else getattr(c, field)
             return await prompt(
-                state, field, key, current=getattr(c, field) or "Введи новое значение."
+                state, field, key, current=current or "Введи новое значение."
             )
         return menu.choices(c, field)
     if action in ("set", "yes"):
@@ -233,7 +243,9 @@ async def channel_action(desk, state, uid, action, parts):
             desk, state, uid, c, parts[1], int(parts[2]), action == "yes"
         )
     if action == "history":
-        return menu.history_screen(c, await store.issue_list(uid, key))
+        page = max(0, int(parts[1])) if len(parts) > 1 else 0
+        jobs, more = await store.issue_list(uid, key, page)
+        return menu.history_screen(c, jobs, page, more)
     elif action == "remove":
         return (
             f"Отключить «{c.title}» и удалить его настройки и историю из базы? Посты в Telegram останутся.",
@@ -295,6 +307,8 @@ async def receive(desk, state, m):
             "" if action in ("sample", "voice", "notes") and text == "-" else text,
         )
     await state.clear()
+    if action == "mix_weights":
+        return menu.choices(await desk.store.channel(uid, cid), "post_type")
     return await menu.channel(desk.store, uid, cid)
 
 

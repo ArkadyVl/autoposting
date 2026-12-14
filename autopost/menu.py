@@ -6,11 +6,12 @@ from datetime import datetime
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.formatting import Text
 
+from .core import TYPES
 from .db import OPTIONS
 from .memory import RATINGS, Memory
-from .post import GENRE_ICON, other_sources, preview
+from .post import other_sources, preview
 from .presets import BLOG_EXAMPLE, LIVE_BLOG, PRESETS, STANDARD
-from .schedule import ZoneError, zone
+from .schedule import MIX, ZoneError, zone
 
 LABELS = {
     "topic": "🎯 Тематика канала",
@@ -19,6 +20,7 @@ LABELS = {
     "style": "✍️ Стиль",
     "sample": "📖 Пример поста",
     "post_type": "📚 Тип поста",
+    "mix_weights": "⚖️ Пропорции микса",
     "interval": "⏱ Интервал",
     "hours": "🗞 Свежесть",
     "max_chars": "📏 Длина",
@@ -33,6 +35,21 @@ LABELS = {
     "zone": "🌐 Часовой пояс",
     "days": "📅 Дни недели",
     "windows": "🕰 Окна публикаций",
+}
+GENRE_ICON = {
+    "новость": "📰",
+    "юмор": "😂",
+    "сатира": "🎭",
+    "совет": "💡",
+    "интересный факт": "🔍",
+    "разбор": "🧐",
+    "дайджест": "🗂️",
+    "миф или правда": "⚖️",
+    "прогноз": "🔮",
+    "мнение": "💭",
+    "контраргумент": "🔥",
+    "микс": "🎚️",
+    "пропустить": "⏭️",
 }
 IMAGES = {
     "none": "Без фото",
@@ -72,6 +89,12 @@ def back(cid):
 
 def fields(cid, *names):
     return [(LABELS[name], f"field:{cid}:{name}") for name in names]
+
+
+def mix_lines(c):
+    return "\n".join(
+        f"{genre} {percent}%" for genre, percent in (c.mix_weights or MIX).items()
+    )
 
 
 def value_label(field, value):
@@ -218,39 +241,64 @@ def section(c, action):
     return text, keyboard(*rows, back(cid))
 
 
-def choices(c, field):
-    options = OPTIONS[field]
+def option_rows(field, options, current, action):
     buttons = []
     for i, v in enumerate(options):
-        icon = (
-            "✅"
-            if getattr(c, field) == v
-            else GENRE_ICON.get(v, LABELS[field].split()[0])
-        )
-        buttons.append((f"{icon} {value_label(field, v)}", f"set:{c.id}:{field}:{i}"))
+        icon = "✅" if current == v else GENRE_ICON.get(v, LABELS[field].split()[0])
+        buttons.append((f"{icon} {value_label(field, v)}", f"{action}:{i}"))
+    return [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+
+
+def genre_screen(j):
+    rows = option_rows("post_type", TYPES, j.genre, f"genre:{j.id}:{j.version}")
+    return (
+        f"📚 Какой жанр у выпуска #{j.id}?\n\nИзменятся статистика и выбор микса. Текст в канале останется прежним.",
+        keyboard(*rows, [("🔙 К выпуску", f"job:{j.id}")]),
+    )
+
+
+def choices(c, field):
+    rows = option_rows(field, OPTIONS[field], getattr(c, field), f"set:{c.id}:{field}")
     if field == "author_preset":
         text = (
             f"🎛️ Готовые сеты  •  {c.title}\n\n"
-            "📝 Обычный — развёрнутый текст с эмодзи.\n\n"
+            "📝 Обычный — длина и подача зависят от жанра. Эмодзи по смыслу.\n\n"
             "💬 Живой блог — разговор с читателем. К новости бывает достаточно одной реплики, "
             "в разборе можно углубиться в детали. Эмодзи по ситуации.\n\n"
             f"Пример из «Живого блога»\n{BLOG_EXAMPLE}\n\n"
             "Сет действует на новые выпуски этого канала. Твои настройки автора сохранятся."
         )
-        return text, keyboard(buttons, [("🔙 К автору", f"author:{c.id}")])
+        return text, keyboard(*rows, [("🔙 К автору", f"author:{c.id}")])
     notes = {
         "image": "Используй только изображения с разрешением. Подпись до 950 знаков. У колонок нет фото из статьи.",
         "auto": "Ручной запуск всегда создаёт черновик. Автопубликация действует только по расписанию.",
         "interval": "Первый запуск через выбранный интервал. Заменяет окна.",
         "personal": "Личный профиль настраивается на сервере. Никогда не присылай ключи боту.",
-        "post_type": "💭 Мнение и 🔥 Контраргумент — колонки без новостного повода.\n🎲 Микс — 45% мнений, 15% контраргументов, 20% новостей, 10% разборов, по 5% юмора и сатиры.",
+        "post_type": (
+            "💭 Мнение и 🔥 Контраргумент — колонки без новостного повода.\n"
+            "Жанр в окне расписания имеет приоритет.\n"
+            f"Если нет материала — {c.fallback}.\n\n"
+            "🎚️ Микс выбирает жанр с наибольшим отставанием от цели по всем публикациям через бота.\n\n"
+            + mix_lines(c)
+        ),
         "fallback": "Если нет свежего повода, можно написать субъективную колонку без источников. При автопубликации она тоже может выйти автоматически.",
         "profanity": "«Иногда» допускает мат по ситуации. «Крепко» просит одно уместное выражение без цензуры. Для деликатных тем остаётся сдержанный тон.",
         "days": "Выбери дни для окон. Фиксированный интервал не изменится.",
     }
     return LABELS[field] + "\n\n" + notes.get(field, "Выбери вариант."), keyboard(
-        *(buttons[i : i + 2] for i in range(0, len(buttons), 2)), back(c.id)
+        *rows,
+        fields(c.id, "mix_weights") if field == "post_type" else [],
+        back(c.id),
     )
+
+
+def page_buttons(action, page, more):
+    buttons = []
+    if page:
+        buttons.append(("⬅️ Новее", f"{action}:{page - 1}"))
+    if more:
+        buttons.append(("➡️ Раньше", f"{action}:{page + 1}"))
+    return buttons
 
 
 def memory_screen(c, history, page):
@@ -267,15 +315,13 @@ def memory_screen(c, history, page):
         f"📌 #{item['id']}  ·  {item['date']}\n{item['summary']}" for item in window
     )
     entries = [(f"📖 #{item['id']}", f"read:{item['id']}:{page}") for item in window]
-    nav = []
-    if page:
-        nav.append(("⬅️ Новее", f"memory:{c.id}:{page - 1}"))
-    if (page + 1) * 6 < len(index):
-        nav.append(("➡️ Раньше", f"memory:{c.id}:{page + 1}"))
+    nav = page_buttons(f"memory:{c.id}", page, (page + 1) * 6 < len(index))
     return "\n\n".join(lines), keyboard(entries[:3], entries[3:], nav, back(c.id))
 
 
 def history_label(job):
+    if job.status == "posted" and job.genre:
+        return f"✅ {job.genre.capitalize()}"
     if job.status not in {"failed", "skipped"} or not job.reason:
         return STATUS[job.status]
     icon = STATUS[job.status].split()[0]
@@ -301,14 +347,17 @@ def history_label(job):
     return f"{icon} {summary}"
 
 
-def history_screen(c, jobs):
+def history_screen(c, jobs, page, more):
     tz, timezone = clock(c.zone)
     rows = []
     for j in jobs:
         label = history_label(j)
         rows.append([(f"{label} · #{j.id} · {date(j.changed, tz)}", f"job:{j.id}")])
-    return f"📜 {c.title}\nПоследние выпуски · {timezone}", keyboard(
-        [("🧠 Память канала", f"memory:{c.id}:0")], *rows, back(c.id)
+    return f"📜 {c.title}\nИстория · стр. {page + 1} · {timezone}", keyboard(
+        [("🧠 Память канала", f"memory:{c.id}:0")],
+        *rows,
+        page_buttons(f"history:{c.id}", page, more),
+        back(c.id),
     )
 
 
@@ -338,6 +387,8 @@ def job_screen(j, c):
             [("✅ Уже опубликован", "confirmed:" + token)],
             [("🗑 Нет в канале • закрыть", "closed:" + token)],
         ]
+    elif j.status == "posted":
+        rows = [[("📚 Уточнить жанр", "genre:" + token)]]
     elif j.active:
         rows = [[("🔄 Обновить", f"job:{j.id}")]]
     if j.photo:

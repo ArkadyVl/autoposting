@@ -200,6 +200,7 @@ class Newsroom:
             req.max_chars,
             model.tokens,
         )
+        result.genre = req.post_type
         return result, urls, model.tokens, photos.get(urls[0], "") if urls else ""
 
     async def illustrate(self, text):

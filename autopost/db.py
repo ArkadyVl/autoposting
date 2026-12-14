@@ -6,6 +6,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     ForeignKey,
+    Index,
     String,
     Text,
     UniqueConstraint,
@@ -20,6 +21,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from .contracts import Request
+from .core import TYPES
 from .memory import RATINGS, preferences, summarize
 from .presets import PRESETS, STANDARD
 from .schedule import (
@@ -27,6 +29,7 @@ from .schedule import (
     ZoneError,
     choose_genre,
     next_slot,
+    parse_mix,
     parse_windows,
     window_at,
     zone,
@@ -50,6 +53,7 @@ class Channel(Base):
     title: Mapped[str]
     topic: Mapped[str] = mapped_column(default="")
     post_type: Mapped[str] = mapped_column(default="новость")
+    mix_weights: Mapped[dict[str, int]] = mapped_column(JSON, server_default="{}")
     audience: Mapped[str] = mapped_column(
         default=Request.model_fields["audience"].default
     )
@@ -107,6 +111,9 @@ class Job(Base):
     original: Mapped[str] = mapped_column(server_default="")
 
 
+genre_index = Index("ix_jobs_channel_status_genre", Job.channel, Job.status, Job.genre)
+
+
 class Panel(Base):
     __tablename__ = "panels"
     lease: Mapped[int] = mapped_column(BigInteger, server_default="0")
@@ -135,6 +142,7 @@ def upgrade(conn):
                 "days",
                 "windows",
                 "author_preset",
+                "mix_weights",
             ),
         ),
         (Panel.__table__, ("lease",)),
@@ -159,6 +167,7 @@ def upgrade(conn):
                 conn.exec_driver_sql(
                     f"ALTER TABLE {table.name} ADD COLUMN {definition}"
                 )
+    genre_index.create(conn, checkfirst=True)
 
 
 class Notice(Exception):
@@ -167,6 +176,7 @@ class Notice(Exception):
 
 TEXT_FIELDS = {
     "topic": 200,
+    "mix_weights": 400,
     "voice": 500,
     "notes": 1000,
     "zone": 64,
@@ -247,16 +257,17 @@ class Store:
                 raise Notice("Канал недоступен.")
             return row
 
-    async def issue_list(self, owner, cid):
+    async def issue_list(self, owner, cid, page=0, size=10):
         query = (
-            select(Job.id, Job.status, Job.changed, Job.reason)
+            select(Job.id, Job.status, Job.changed, Job.reason, Job.genre)
             .join(Channel, Channel.id == Job.channel)
             .where(Channel.owner == owner, Job.channel == cid)
             .order_by(Job.id.desc())
-            .limit(10)
+            .limit(size + 1)
         )
         async with self.session() as s:
-            return (await s.execute(query)).all()
+            rows = (await s.execute(query.offset(page * size))).all()
+        return rows[:size], len(rows) > size
 
     async def channel(self, owner, cid):
         async with self.session() as s:
@@ -281,6 +292,11 @@ class Store:
         elif field not in OPTIONS or value not in OPTIONS[field]:
             raise Notice("Неизвестный параметр.")
         changes = {field: value}
+        if field == "mix_weights":
+            try:
+                changes[field] = parse_mix(value)
+            except ValueError as exc:
+                raise Notice(str(exc)) from None
         if field == "interval":
             if value and not c.topic:
                 raise Notice("Сначала задай тему.")
@@ -379,6 +395,26 @@ class Store:
                 raise Notice("Выпуск недоступен.")
             return row
 
+    async def relabel(self, owner, jid, version, genre):
+        """Correct the history without changing the post or its publication time."""
+        if genre not in TYPES:
+            raise Notice("Выбери жанр публикации.")
+        async with self.session.begin() as s:
+            job = await s.scalar(
+                update(Job)
+                .where(
+                    Job.id == jid,
+                    Job.version == version,
+                    Job.status == "posted",
+                    Job.channel.in_(select(Channel.id).where(Channel.owner == owner)),
+                )
+                .values(genre=genre, version=Job.version + 1)
+                .returning(Job)
+            )
+            if not job:
+                raise Notice("Публикация недоступна или уже изменилась.")
+            return job
+
     async def rate(self, owner, jid, rating, comment=""):
         if rating not in RATINGS or len(comment) > 300:
             raise Notice("Проверь оценку и длину комментария.")
@@ -444,18 +480,19 @@ class Store:
                     if slot is not None:
                         return None
                     raise Notice("Уже есть активный выпуск. Открой его в меню канала.")
-                recent = await s.scalars(
-                    select(Job.genre)
-                    .where(Job.channel == cid, Job.status == "posted")
-                    .order_by(Job.id.desc())
-                    .limit(2)
-                )
+                if mode == "микс":
+                    rows = await s.execute(
+                        select(Job.genre, func.count())
+                        .where(Job.channel == cid, Job.status == "posted")
+                        .group_by(Job.genre)
+                    )
+                    mode = choose_genre(mode, dict(rows.all()), c.mix_weights)
                 j = Job(
                     channel=cid,
                     active=cid,
                     slot=slot,
                     revision=c.revision,
-                    genre=choose_genre(mode, recent.all()),
+                    genre=mode,
                     author_preset=c.author_preset,
                     until=until,
                 )

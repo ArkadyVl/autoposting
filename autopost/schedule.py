@@ -3,6 +3,7 @@
 import itertools
 import random
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -20,13 +21,39 @@ MIX = {
 GENRES = (*TYPES, "микс")
 
 
-def choose_genre(mode, recent):
+def parse_mix(text):
+    """Unlisted genres have a zero target. An empty mapping restores the defaults."""
+    if text.strip() == "-":
+        return {}
+    weights = {}
+    for line in re.split(r"[,;\n]+", text.strip().lower()):
+        match = re.fullmatch(r"(.+?)(?:\s*[:=—]\s*|\s+)(\d{1,3})\s*%?", line.strip())
+        if not match or match[1] not in TYPES:
+            raise ValueError("Укажи тип и целый процент, например «юмор 30».")
+        genre, percent = match[1], int(match[2])
+        if genre in weights:
+            raise ValueError(f"Жанр «{genre}» указан дважды.")
+        weights[genre] = percent
+    if sum(weights.values()) != 100:
+        raise ValueError(f"Сумма должна быть 100%. Сейчас {sum(weights.values())}%.")
+    return {genre: weight for genre, weight in weights.items() if weight}
+
+
+def choose_genre(mode, published, targets=None):
     if mode != "микс":
         return mode
-    weights = MIX.copy()
-    if len(recent) >= 2 and recent[0] == recent[1]:
-        weights.pop(recent[0], None)
-    return random.choices(list(weights), weights=list(weights.values()))[0]
+    weights = targets or MIX
+    counts = Counter(published)
+    total = counts.total()
+    # Multiply the percentage-point deficit by total to avoid rounding.
+    # On a tie (including the first post), prefer higher weight, then genre order.
+    return max(
+        (genre for genre in TYPES if weights.get(genre, 0) > 0),
+        key=lambda genre: (
+            weights[genre] * total - 100 * counts[genre],
+            weights[genre],
+        ),
+    )
 
 
 class ZoneError(ValueError):

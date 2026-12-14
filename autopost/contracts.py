@@ -83,6 +83,7 @@ class Review(Contract):
 
 class Result(Contract):
     status: Literal["ok", "needs_review", "no_content", "error"]
+    genre: Kind | None = Field(default=None, exclude=True)
     reason: str = ""
     text: str = ""
     sources: list[Source] = Field(default_factory=list)
