@@ -6,7 +6,7 @@ from difflib import SequenceMatcher
 from pydantic import Field, ValidationError
 
 from .contracts import Contract, Draft, Result, Review
-from .core import TYPES, ReplyError, link_issue, oversized, validation_field
+from .core import ReplyError, genre_guide, link_issue, oversized, validation_field
 from .llm import PROMPTS
 from .memory import Memory
 from .passages import numbered_sources, resolve
@@ -81,29 +81,30 @@ class Editor:
 
     async def __call__(self, stage, data):
         writing = stage in WRITING
+        request = data["request"]
+        target = data.get("target_chars", request["max_chars"])
+        rhythm = blog_rhythm(
+            request["post_type"], target, preset=self.context["author_preset"]
+        )
         if writing and self.to_shorten is not None:
-            return await self._shorten(data["request"])
+            return await self._shorten(
+                request, data["genre"], rhythm.get("usually_under", target)
+            )
         # Full history stays local for duplicate detection in core.generate.
         payload = {
             **data,
             **self.context,
-            "request": {**data["request"], "history": []},
+            "request": {**request, "history": []},
             "memory": self.memory.index,
             "full_post": self.memory.opened,
         }
-        request = data["request"]
-        rhythm = {}
-        if self.blog:
-            rhythm = blog_rhythm(request["post_type"], request["max_chars"])
-            payload["genre"] = rhythm.pop("genre", data["genre"])
         if writing:
             self.previous = ""
             payload["min_chars"] = self.minimum
             if self.blog:
+                payload.pop("target_chars")
+            if rhythm:
                 payload["rhythm"] = rhythm
-            else:
-                payload["target_chars"] = request["max_chars"] * 4 // 5
-                payload["target_words"] = payload["target_chars"] // 7
             payload["revision"] = self.revision
             if stage == "write":
                 payload["sources"] = numbered_sources(data["sources"])
@@ -131,20 +132,19 @@ class Editor:
                 {**payload, "full_post": self.memory.opened, "revision": retry},
             )
 
-    async def _shorten(self, request):
+    async def _shorten(self, request, brief, target):
         # Reuse the already matched evidence. Only the body can change here.
         candidate = self.to_shorten
-        target = request["max_chars"] * 2 // 3
         answer = await self.model(
             "shorten",
             {
                 "text": candidate.text,
                 "language": request["language"],
-                "genre": request["post_type"],
+                "post_type": request["post_type"],
+                "genre": brief,
                 "author_preset": self.context["author_preset"],
                 "min_chars": self.minimum,
-                "target_chars": target,
-                "target_words": target // 7,
+                "target_chars": min(target, request["max_chars"] * 2 // 3),
                 "max_chars": request["max_chars"],
                 "avoid": self.context["avoid"],
                 "evidence": [e.quote for e in candidate.evidence],
@@ -187,11 +187,8 @@ class Editor:
             raise ReplyError(f"{name} — {issue}. Верни JSON строго по схеме.") from None
 
     async def column(self, req):
-        context = {
-            "request": req.model_dump(exclude={"used_urls", "history"}),
-            "genre": TYPES[req.post_type],
-        }
-        draft = await self("column", context)
+        request = req.model_dump(exclude={"used_urls", "history"})
+        draft = await self("column", {"request": request, **genre_guide(req)})
         if draft == {"skip": True}:
             return Result(status="no_content", reason="Нет новой мысли для колонки")
         text = draft.text
@@ -210,7 +207,14 @@ class Editor:
             return Result(status="no_content", reason="Повтор колонки")
         if len(text) > req.max_chars:
             return oversized(text, req.max_chars)
-        review = await self("column_check", {**context, "draft": draft.model_dump()})
+        review = await self(
+            "column_check",
+            {
+                "request": request,
+                **genre_guide(req, review=True),
+                "draft": draft.model_dump(),
+            },
+        )
         return Result(
             status="ok" if review.approved else "needs_review",
             text=text,

@@ -14,6 +14,17 @@ from .llm import PROMPTS
 TYPES = json.loads((PROMPTS / "types.json").read_text(encoding="utf8"))
 
 
+def genre_guide(req, *, review=False):
+    """Keep the editor's test separate from the author's writing brief."""
+    spec = TYPES[req.post_type]
+    if review:
+        return {"genre": spec["brief"], "genre_check": spec["check"]}
+    return {
+        "genre": spec["brief"],
+        "target_chars": min(spec["chars"], req.max_chars * 9 // 10),
+    }
+
+
 class ReplyError(RuntimeError):
     """A model answer failed validation at a known stage."""
 
@@ -73,11 +84,10 @@ async def generate(req: Request, client, model, *, finder=search, now=None) -> R
             context = {
                 "now": now.isoformat(),
                 "request": req.model_dump(exclude={"used_urls"}),
-                "genre": TYPES[req.post_type],
                 "sources": sources,
             }
             stage = "Автор"
-            raw = await model("write", context)
+            raw = await model("write", {**context, **genre_guide(req)})
             if raw == {"skip": True}:
                 return Result(status="no_content", reason="Автор пропустил тему")
             draft = Draft.from_reply(raw)
@@ -117,7 +127,13 @@ async def generate(req: Request, client, model, *, finder=search, now=None) -> R
             stage = "Редактор"
             verdict = Review.model_validate(
                 await model(
-                    "check", {**context, "sources": cited, "draft": draft.model_dump()}
+                    "check",
+                    {
+                        **context,
+                        **genre_guide(req, review=True),
+                        "sources": cited,
+                        "draft": draft.model_dump(),
+                    },
                 )
             )
             return Result(

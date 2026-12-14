@@ -24,8 +24,10 @@ def author_style(preset, style):
     return "\n".join((style, _STYLES[preset], _COMMON))
 
 
-def blog_rhythm(genre, limit):
-    """Use the actual genre of this draft, including a fallback column."""
+def blog_rhythm(genre, limit, *, preset=LIVE_BLOG):
+    """The standard writer borrows comic timing, keeping its own length target."""
+    if preset == STANDARD:
+        return {"examples": _RHYTHMS[genre]["examples"]} if genre == "юмор" else {}
     key = {
         "интересный факт": "новость",
         "сатира": "юмор",

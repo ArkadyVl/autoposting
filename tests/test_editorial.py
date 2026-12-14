@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from autopost.contracts import Request, Source
-from autopost.core import TYPES
+from autopost.core import TYPES, genre_guide
 from autopost.feeds import rank
 from autopost.memory import Memory, summarize
 from autopost.newsroom import Newsroom
@@ -66,6 +66,48 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
                 self.c, [self.old], {"owner_feedback": {"скучно": 1}}
             )
 
+    def test_genre_guides_cover_all_types_without_filling_the_limit(self):
+        for kind in TYPES:
+            with self.subTest(kind=kind):
+                req = Request(topic="Экономика", post_type=kind, max_chars=200)
+                self.assertLess(genre_guide(req)["target_chars"], req.max_chars)
+                self.assertTrue(genre_guide(req, review=True)["genre_check"])
+        self.assertLess(TYPES["юмор"]["chars"], TYPES["разбор"]["chars"])
+
+    async def test_humour_revision_keeps_evidence_and_requires_a_turn(self):
+        self.c.post_type = "юмор"
+        issue = "Пересказ. Обыграй формулировку банка в последней реплике."
+        joke = {**DRAFT, "text": QUOTE + "\n\nА можно я тоже пересмотрю? 🙃"}
+        result, urls, *_ = await self.write(
+            [DRAFT, {"approved": False, "reason": issue}, joke, OK], [SOURCE]
+        )
+        self.assertEqual(
+            (result.status, result.text, result.genre), ("ok", joke["text"], "юмор")
+        )
+        self.assertEqual(urls, [str(SOURCE.url)])
+        self.search.assert_awaited_once()
+        writer, review, retry, final = [a.args[1] for a in self.model.await_args_list]
+        self.assertEqual(writer["target_chars"], TYPES["юмор"]["chars"])
+        self.assertEqual(
+            writer["rhythm"]["examples"], blog_rhythm("юмор", 900)["examples"]
+        )
+        self.assertNotIn("rhythm", review)
+        self.assertNotIn("genre_check", writer)
+        self.assertEqual(review["genre_check"], TYPES["юмор"]["check"])
+        self.assertEqual(retry["revision"]["issues"], issue)
+        self.assertEqual(retry["genre"], writer["genre"])
+        self.assertEqual(final["draft"], joke)
+
+    async def test_humour_example_cannot_be_published_as_a_draft(self):
+        self.c.post_type = "юмор"
+        copied = {**DRAFT, "text": blog_rhythm("юмор", 900)["examples"][0]}
+        result, *_ = await self.write([copied, copied], [SOURCE])
+        self.assertEqual(result.status, "needs_review")
+        self.assertIn("образец", result.reason)
+        self.assertEqual(
+            [a.args[0] for a in self.model.await_args_list], ["write", "write"]
+        )
+
     async def test_blog_short_news_still_needs_evidence_and_review(self):
         self.c.post_type = "новость"
         draft = {
@@ -75,7 +117,7 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
         result, *_ = await self.write([draft, draft], [SOURCE])
         self.assertEqual(result.status, "error")
         standard = self.model.await_args_list[0].args[1]
-        self.assertEqual(standard["target_chars"], 720)
+        self.assertEqual(standard["target_chars"], TYPES["новость"]["chars"])
         self.assertNotIn("rhythm", standard)
         self.c.author_preset = "live_blog"
         bad = {**draft, "evidence": [{"source": 1, "passage": 98}]}
@@ -105,6 +147,8 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.text, urls), ("ok", line, []))
         first, expanded, review = [call.args[1] for call in self.model.await_args_list]
         self.assertEqual(first["request"]["post_type"], "мнение")
+        self.assertEqual(result.genre, "мнение")
+        self.assertEqual(review["genre_check"], TYPES["мнение"]["check"])
         self.assertEqual(
             first["rhythm"]["examples"], blog_rhythm("мнение", 900)["examples"]
         )
@@ -254,7 +298,8 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sources", payload)
         self.assertEqual(payload["evidence"], [QUOTE])
         self.assertEqual(payload["max_chars"], 950)
-        self.assertLess(payload["target_words"], calls[0].args[1]["target_words"])
+        self.assertLessEqual(payload["target_chars"], calls[0].args[1]["target_chars"])
+        self.assertEqual(payload["genre"], calls[0].args[1]["genre"])
         self.assertEqual(calls[-1].args[1]["draft"], DRAFT)
 
     async def test_shorten_cannot_bypass_review(self):
