@@ -7,7 +7,7 @@ from difflib import SequenceMatcher
 import httpx
 from pydantic import ValidationError
 
-from .contracts import Draft, Request, Result, Review
+from .contracts import POSITION_REQUIRED, Draft, Request, Result, Review
 from .feeds import search
 from .llm import PROMPTS
 
@@ -71,6 +71,8 @@ def original_quote(quote, source):
 
 
 async def generate(req: Request, client, model, *, finder=search, now=None) -> Result:
+    if req.needs_position:
+        return Result(status="no_content", reason=POSITION_REQUIRED)
     stage = "RSS"
     now = now or datetime.now(UTC)
     try:

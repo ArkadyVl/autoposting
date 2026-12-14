@@ -6,12 +6,13 @@ from datetime import datetime
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.formatting import Text
 
+from .contracts import POSITION_GENRES
 from .core import TYPES
 from .db import OPTIONS
 from .memory import RATINGS, Memory
 from .post import other_sources, preview
 from .presets import BLOG_EXAMPLE, LIVE_BLOG, PRESETS, STANDARD
-from .schedule import MIX, ZoneError, zone
+from .schedule import MIX, ZoneError, active_mix, zone
 
 LABELS = {
     "topic": "🎯 Тематика канала",
@@ -28,10 +29,10 @@ LABELS = {
     "personal": "🧠 Профиль ИИ",
     "auto": "🚀 Публикация",
     "voice": "🎭 Характер",
+    "position": "💬 Позиция",
     "author_preset": "🎛️ Готовые сеты",
     "notes": "📓 Из жизни",
     "profanity": "🌶 Лексика",
-    "fallback": "💡 Если нет новостей",
     "zone": "🌐 Часовой пояс",
     "days": "📅 Дни недели",
     "windows": "🕰 Окна публикаций",
@@ -174,6 +175,12 @@ async def channel(store, owner, cid):
     if active_id:
         text += "\nПока выпуск открыт, следующие запуски пропускаются."
         top = (f"{STATUS[status]}  #{active_id}", f"job:{active_id}")
+    elif c.topic and (
+        (c.post_type in POSITION_GENRES and not c.position.strip())
+        or (c.post_type == "микс" and not active_mix(c))
+    ):
+        text += "\nДля выбранного жанра нужна позиция автора."
+        top = ("💬 Задать позицию", f"field:{cid}:position")
     elif c.topic:
         top = ("📝 Создать черновик", f"new:{cid}")
     else:
@@ -195,10 +202,11 @@ def section(c, action):
             f"🎭 Автор  •  {c.title}\n🎛️ Сет — {PRESETS[c.author_preset]}\n\n"
             f"👥 {c.audience}\n✍️ {c.style}\n🎭 {c.voice or 'Характер не задан'}\n"
             f"🌶 Лексика — {c.profanity}\n📖 Пример — {'добавлен' if c.sample else 'нет'}\n"
-            f"📓 Заметки — {'добавлены' if c.notes else 'нет'}"
+            f"📓 Заметки — {'добавлены' if c.notes else 'нет'}\n"
+            f"💬 Позиция — {c.position or 'не задана'}"
         )
         rows = [
-            fields(cid, "author_preset"),
+            fields(cid, "author_preset", "position"),
             fields(cid, "voice", "style"),
             fields(cid, "audience", "profanity"),
             fields(cid, "sample", "notes"),
@@ -211,13 +219,12 @@ def section(c, action):
         )
         text = (
             f"⚙️ Контент  •  {c.title}\n\n🌍 {c.language} · до {c.max_chars} зн.\n"
-            f"🖼 {IMAGES[c.image]} · 🗞 {c.hours} ч\n💡 Если нет новостей — {c.fallback}\n"
+            f"🖼 {IMAGES[c.image]} · 🗞 {c.hours} ч\n"
             f"🧠 {value_label('personal', c.personal)} · {provider[:32]}\n{model[:100]}"
         )
         rows = [
             fields(cid, "language", "max_chars"),
             fields(cid, "hours", "image"),
-            fields(cid, "fallback"),
             fields(cid, "personal"),
         ]
     else:
@@ -270,24 +277,27 @@ def choices(c, field):
         )
         return text, keyboard(*rows, [("🔙 К автору", f"author:{c.id}")])
     notes = {
-        "image": "Используй только изображения с разрешением. Подпись до 950 знаков. У колонок нет фото из статьи.",
+        "image": "Используй только изображения с разрешением. Подпись до 950 знаков.",
         "auto": "Ручной запуск всегда создаёт черновик. Автопубликация действует только по расписанию.",
         "interval": "Первый запуск через выбранный интервал. Заменяет окна.",
         "personal": "Личный профиль настраивается на сервере. Никогда не присылай ключи боту.",
         "post_type": (
-            "💭 Мнение и 🔥 Контраргумент — колонки без новостного повода.\n"
-            "Жанр в окне расписания имеет приоритет.\n"
-            f"Если нет материала — {c.fallback}.\n\n"
-            "🎚️ Микс выбирает жанр с наибольшим отставанием от цели по всем публикациям через бота.\n\n"
+            "Все жанры опираются на свежие источники. Жанр в окне расписания имеет приоритет.\n\n"
+            "💭 Мнение и 🔥 Контраргумент требуют позиции автора. "
+            + (
+                "Позиция задана."
+                if c.position
+                else "Пока её нет, микс делит их доли между остальными жанрами пропорционально."
+            )
+            + "\n\n🎚️ Микс выбирает жанр с наибольшим отставанием от цели. Сохранённые доли\n"
             + mix_lines(c)
         ),
-        "fallback": "Если нет свежего повода, можно написать субъективную колонку без источников. При автопубликации она тоже может выйти автоматически.",
         "profanity": "«Иногда» допускает мат по ситуации. «Крепко» просит одно уместное выражение без цензуры. Для деликатных тем остаётся сдержанный тон.",
         "days": "Выбери дни для окон. Фиксированный интервал не изменится.",
     }
     return LABELS[field] + "\n\n" + notes.get(field, "Выбери вариант."), keyboard(
         *rows,
-        fields(c.id, "mix_weights") if field == "post_type" else [],
+        fields(c.id, "mix_weights", "position") if field == "post_type" else [],
         back(c.id),
     )
 

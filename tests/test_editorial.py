@@ -10,7 +10,9 @@ from autopost.memory import Memory, summarize
 from autopost.newsroom import Newsroom
 from autopost.presets import blog_rhythm
 
-TEXT = "Я бы сначала посчитал, сколько стоит мой свободный вечер. Только потом стал бы обсуждать скидки."
+TEXT = (
+    "Банк поменял условия кредитов. Начну с комиссий. Сколько я в итоге верну за год?"
+)
 OK = {"approved": True, "reason": "Проверено"}
 QUOTE = "Банк пересмотрел условия выдачи кредитов."
 SOURCE = Source(
@@ -23,6 +25,8 @@ DRAFT = {
     "text": QUOTE + " Что изменится для заёмщиков?",
     "evidence": [{"source": 1, "quote": QUOTE}],
 }
+
+OPINION = {**DRAFT, "text": TEXT}
 
 
 class EditorialTest(unittest.IsolatedAsyncioTestCase):
@@ -38,13 +42,16 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
             notes="Я копил на велосипед",
             voice="прагматик",
             profanity="крепко",
-            fallback="пропустить",
+            position="Я смотрю на полную стоимость кредита с учётом комиссий.",
             hours=24,
             max_chars=900,
             image="none",
         )
         self.old = SimpleNamespace(
             id=32,
+            genre="мнение",
+            original="",
+            rating="",
             text="Летний отпуск. "
             + "длинная история " * 60
             + "Я считаю, что отдых важнее премии.",
@@ -59,7 +66,10 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
         self.model.tokens = 100
         with (
             patch("autopost.newsroom.gateway", return_value=self.model),
-            patch("autopost.newsroom.search", return_value=items or []) as search,
+            patch(
+                "autopost.newsroom.search",
+                return_value=[SOURCE] if items is None else items,
+            ) as search,
         ):
             self.search = search
             return await Newsroom(None).write(
@@ -136,40 +146,104 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("rhythm", review)
         self.assertEqual(review["author_preset"], "live_blog")
 
-    async def test_blog_fallback_uses_own_voice_memory_and_column_rules(self):
+    async def test_personal_genres_use_position_and_verified_evidence(self):
         self.c.author_preset = "live_blog"
-        self.c.post_type = "разбор"
-        self.c.fallback = "мнение"
         self.c.sample = "Пример владельца"
         self.c.profanity = "без мата"
-        line = "я бы лучше взял выходной"
-        result, urls, *_ = await self.write([{"read_post": 32}, {"text": line}, OK])
-        self.assertEqual((result.status, result.text, urls), ("ok", line, []))
-        first, expanded, review = [call.args[1] for call in self.model.await_args_list]
-        self.assertEqual(first["request"]["post_type"], "мнение")
-        self.assertEqual(result.genre, "мнение")
-        self.assertEqual(review["genre_check"], TYPES["мнение"]["check"])
+        for genre in ("мнение", "контраргумент"):
+            self.c.post_type = genre
+            result, urls, *_ = await self.write(
+                [
+                    {"read_post": 32},
+                    {"text": TEXT, "evidence": [{"source": 1, "passage": 1}]},
+                    OK,
+                ]
+            )
+            self.assertEqual(
+                (result.status, result.genre, urls), ("ok", genre, [str(SOURCE.url)])
+            )
+            first, expanded, review = [
+                call.args[1] for call in self.model.await_args_list
+            ]
+            for payload in (first, expanded, review):
+                self.assertEqual(payload["request"]["position"], self.c.position)
+                self.assertEqual(payload["request"]["post_type"], genre)
+                self.assertEqual(payload["style_example"], self.c.sample)
+                self.assertEqual(payload["profanity"], "без мата")
+            self.assertNotIn("examples", first["rhythm"])
+            self.assertEqual(review["genre_check"], TYPES[genre]["check"])
+            self.assertEqual(review["draft"]["evidence"], DRAFT["evidence"])
+            self.assertEqual(expanded["full_post"]["text"], self.old.text)
+            self.search.assert_awaited_once()
+
+    async def test_no_position_means_no_search_or_model_call(self):
+        self.c.position = "   "
+        self.c.sample = "Это образец стиля, даже если в нём есть чужое мнение."
+        self.old.original = "Это правка, а не позиция."
+        for genre in ("мнение", "контраргумент"):
+            self.c.post_type = genre
+            with (
+                patch("autopost.newsroom.gateway") as provider,
+                patch("autopost.newsroom.search") as search,
+            ):
+                result, urls, tokens, _ = await Newsroom(None).write(self.c, [self.old])
+                self.assertEqual((result.status, tokens, urls), ("no_content", 0, []))
+                self.assertIn("Позиция", result.reason)
+                provider.assert_not_called()
+                search.assert_not_awaited()
+
+    async def test_author_edits_replace_stock_examples_only_in_their_genre(self):
+        self.c.post_type = "юмор"
+        self.old.genre = "юмор"
+        self.old.original = "Вклад можно открыть до пятницы. Дальше условия поменяются."
+        self.old.summary = "Вклад можно открыть до пятницы."
+        added = "А зарплата, как назло, в понедельник."
+        self.old.text = self.old.summary + "\n\n" + added
+        for rating, status, genre, selected in (
+            ("", "posted", "юмор", True),
+            ("понравилось", "posted", "юмор", True),
+            ("шаблонно", "posted", "юмор", False),
+            ("", "posted", "новость", False),
+            ("", "rejected", "юмор", False),
+        ):
+            self.old.rating, self.old.status, self.old.genre = rating, status, genre
+            await self.write([DRAFT, OK])
+            first = self.model.await_args_list[0].args[1]
+            self.assertEqual(first["style_example"], added if selected else "")
+            self.assertEqual("rhythm" in first, not selected)
+        self.old.status = "posted"
+        self.c.sample = "Текст из настроек приоритетнее истории"
+        await self.write([DRAFT, OK])
         self.assertEqual(
-            first["rhythm"]["examples"], blog_rhythm("мнение", 900)["examples"]
+            self.model.await_args_list[0].args[1]["style_example"], self.c.sample
         )
-        self.assertEqual(first["genre"], review["genre"])
-        self.assertEqual(first["style_example"], self.c.sample)
-        self.assertEqual(first["profanity"], self.c.profanity)
-        self.assertEqual(expanded["full_post"]["text"], self.old.text)
-        self.assertEqual(expanded["rhythm"], first["rhythm"])
-        result, *_ = await self.write([{"text": "я бы взял 2 выходных"}] * 2)
+
+    def test_style_sample_skips_cosmetic_edits_and_long_sentences(self):
+        self.old.original = "Всё, вклад продлили на 3 месяца!"
+        for change in (
+            "все. Вклад продлили на 6 месяцев.",
+            "Всё, вклад продлили на 3 месяца! 😊",
+            "Я бы предпочёл " + "другое " * 40,
+        ):
+            self.old.text = change
+            self.assertEqual(Memory([self.old]).edited_sample("мнение"), "")
+
+    async def test_standard_writer_cannot_copy_short_personal_sample(self):
+        self.c.sample = "Да где ж вы раньше были?"
+        copied = {**DRAFT, "text": QUOTE + "\n\n" + self.c.sample}
+        result, *_ = await self.write([copied, copied])
         self.assertEqual(result.status, "needs_review")
-        self.assertIn("цифры", result.reason)
+        self.assertIn("образец стиля", result.reason)
 
     async def test_blog_rejects_an_example_or_incomplete_line(self):
         self.c.author_preset = "live_blog"
-        example = blog_rhythm("мнение", 900)["examples"][0]
-        for text in ("ну и ну", example.upper() + "!"):
-            result, *_ = await self.write([{"text": text}, {"text": TEXT}, OK])
+        self.c.sample = "Я бы лучше взял выходной и просто прогулялся."
+        for text in ("ну и ну", self.c.sample.upper() + "!"):
+            result, *_ = await self.write([{**DRAFT, "text": text}, OPINION, OK])
             self.assertEqual((result.status, result.text), ("ok", TEXT))
             self.assertEqual(
                 [call.args[0] for call in self.model.await_args_list],
-                ["column", "column", "column_check"],
+                ["write", "write", "check"],
             )
 
     async def test_blog_shortening_preserves_the_preset_and_review(self):
@@ -196,9 +270,9 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_memory(self):
-        result, urls, _, _ = await self.write([{"read_post": 32}, {"text": TEXT}, OK])
+        result, urls, _, _ = await self.write([{"read_post": 32}, OPINION, OK])
         self.assertEqual(result.status, "ok")
-        self.assertFalse(urls)
+        self.assertEqual(urls, [str(SOURCE.url)])
         first = self.model.await_args_list[0].args[1]
         self.assertNotIn(self.old.text, str(first))
         self.assertIn("отдых важнее", first["memory"][0]["summary"])
@@ -208,7 +282,7 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.model.await_args_list[1].args[1]["full_post"]["text"], self.old.text
         )
-        self.search.assert_not_awaited()
+        self.search.assert_awaited_once()
 
     def test_isolation(self):
         m = Memory([self.old])
@@ -219,29 +293,39 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
             m.read(32)
         self.assertLessEqual(len(summarize(self.old.text)), 185)
 
-    async def test_no_news(self):
-        self.c.post_type = "новость"
-        result, *_ = await self.write([])
-        self.assertEqual(result.status, "no_content")
-        self.model.assert_not_awaited()
-        self.c.fallback = "контраргумент"
-        result, *_ = await self.write([{"text": TEXT}, OK])
-        self.assertEqual(result.status, "ok")
-        self.assertIn("Резервная", result.reason)
-        self.assertEqual(self.model.await_args_list[0].args[0], "column")
+    async def test_empty_feed_and_skipped_story_do_not_create_fallbacks(self):
+        self.c.fallback = "контраргумент"  # legacy setting
+        for genre in ("новость", "мнение", "контраргумент"):
+            self.c.post_type = genre
+            result, *_ = await self.write([], [])
+            self.assertEqual(result.status, "no_content")
+            self.model.assert_not_awaited()
+            result, *_ = await self.write([{"skip": True}])
+            self.assertEqual(result.status, "no_content")
+            self.model.assert_awaited_once()
 
     async def test_banlist(self):
         result, *_ = await self.write(
-            [{"text": "Но есть нюанс. " + TEXT}, {"text": TEXT}, OK]
+            [{**DRAFT, "text": "Но есть нюанс. " + TEXT}, OPINION, OK]
         )
         self.assertEqual(result.text, TEXT)
         self.assertIn(
             "штампа", self.model.await_args_list[1].args[1]["revision"]["issues"]
         )
 
-    async def test_invented_stats(self):
-        result, *_ = await self.write([{"text": "95% поддержали решение. " + TEXT}] * 2)
-        self.assertEqual(result.status, "needs_review")
+    async def test_unsourced_opinion_cannot_be_approved(self):
+        for draft in (
+            {"text": TEXT},
+            {"text": TEXT, "evidence": []},
+            {"text": TEXT, "evidence": [{"source": 1, "passage": 99}]},
+        ):
+            result, urls, *_ = await self.write([draft, draft])
+            self.assertEqual(result.status, "error")
+            self.assertFalse(result.text or urls)
+            self.assertEqual(
+                [call.args[0] for call in self.model.await_args_list],
+                ["write", "write"],
+            )
 
     async def test_passage_id_selects_exact_source_and_reaches_review(self):
         self.c.post_type = "новость"
@@ -324,19 +408,24 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(urls, [str(SOURCE.url)])
             self.assertEqual(self.model.await_count, 2)
 
-    async def test_shortened_column_still_obeys_no_numbers(self):
-        result, *_ = await self.write([{"text": "я" * 901}, {"text": "80% " + TEXT}])
-        self.assertEqual(result.status, "needs_review")
-        self.assertIn("цифры", result.reason)
-        self.assertEqual(self.model.await_count, 2)
+    async def test_shortened_opinion_keeps_position_and_evidence(self):
+        result, urls, *_ = await self.write(
+            [{**DRAFT, "text": "я" * 901}, {"text": TEXT}, OK]
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(urls, [str(SOURCE.url)])
+        short, review = self.model.await_args_list[1:]
+        self.assertEqual(short.args[1]["position"], self.c.position)
+        self.assertEqual(short.args[1]["evidence"], [QUOTE])
+        self.assertEqual(review.args[1]["request"]["position"], self.c.position)
 
     async def test_repeated_opening_triggers_targeted_rewrite(self):
         start = "Каждый раз у кассы я думаю о том, "
         self.old.text = start + "почему не взял пакет из дома."
         result, *_ = await self.write(
             [
-                {"text": start + "что важнее для моих знакомых покупателей."},
-                {"text": TEXT},
+                {**DRAFT, "text": start + "что важнее для моих знакомых покупателей."},
+                OPINION,
                 OK,
             ]
         )
@@ -439,29 +528,25 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Цитата №1", calls[1].args[1]["revision"]["issues"])
         self.assertEqual(calls[2].args[1]["draft"], DRAFT)
 
-    async def test_column_writer_and_reviewer_have_separate_instructions(self):
-        result, *_ = await self.write(
-            [{"text": TEXT, "reason": "лишнее"}, {"text": TEXT}, OK]
-        )
+    async def test_writer_and_reviewer_have_separate_instructions(self):
+        result, *_ = await self.write([{"text": TEXT}, OPINION, OK])
         self.assertEqual(result.status, "ok")
         first, retry, review = self.model.await_args_list
         self.assertNotIn("criteria", first.args[1])
-        self.assertIn("reason", retry.args[1]["revision"]["issues"])
+        self.assertIn("evidence", retry.args[1]["revision"]["issues"])
         self.assertIn("criteria", review.args[1])
         self.assertNotIn("revision", review.args[1])
 
     async def test_only_repeat_bad_verdict(self):
-        result, *_ = await self.write([{"text": TEXT}, {"approved": "true"}, OK])
+        result, *_ = await self.write([OPINION, {"approved": "true"}, OK])
         self.assertEqual(result.status, "ok")
         calls = self.model.await_args_list
-        self.assertEqual(
-            [c.args[0] for c in calls], ["column", "column_check", "column_check"]
-        )
+        self.assertEqual([c.args[0] for c in calls], ["write", "check", "check"])
         self.assertEqual(calls[1].args[1]["draft"], calls[2].args[1]["draft"])
         self.assertIn("approved", calls[2].args[1]["revision"]["issues"])
 
-    async def test_column_memory_request_stays_inside_channel(self):
-        result, *_ = await self.write([{"read_post": 999}, {"text": TEXT}, OK])
+    async def test_opinion_memory_request_stays_inside_channel(self):
+        result, *_ = await self.write([{"read_post": 999}, OPINION, OK])
         self.assertEqual(result.status, "ok")
         retry = self.model.await_args_list[1].args[1]
         self.assertIn("read_post", retry["revision"]["issues"])
@@ -481,16 +566,16 @@ class EditorialTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_diagnostics_and_single_shared_retry(self):
         result, *_ = await self.write(
-            [{"text": "мало"}, {"text": TEXT}, {"approved": "secret", "reason": "ok"}]
+            [{"text": "мало"}, OPINION, {"approved": "secret", "reason": "ok"}]
         )
         self.assertEqual(result.status, "error")
         self.assertEqual(self.model.await_count, 3)
-        self.assertIn("Редактор колонки", result.reason)
+        self.assertIn("Редактор", result.reason)
         self.assertIn("approved", result.reason)
         self.assertNotIn("secret", result.reason)
         result, *_ = await self.write([{"text": TEXT, "secret": "secret"}] * 2)
         self.assertEqual(result.status, "error")
-        self.assertIn("Автор колонки", result.reason)
+        self.assertIn("Автор", result.reason)
         self.assertNotIn("secret", result.reason)
         self.assertNotIn("secret", str(self.model.await_args_list[1].args[1]))
 

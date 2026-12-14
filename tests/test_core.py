@@ -26,6 +26,19 @@ OK = {"approved": True, "reason": "Проверено"}
 
 
 class Pipeline(unittest.IsolatedAsyncioTestCase):
+    async def test_author_genres_require_position_before_search(self):
+        finder, writer = AsyncMock(), AsyncMock()
+        for genre in ("мнение", "контраргумент"):
+            result = await generate(
+                Request(topic="космос", post_type=genre, position="  "),
+                None,
+                writer,
+                finder=finder,
+            )
+            self.assertEqual(result.status, "no_content")
+        finder.assert_not_awaited()
+        writer.assert_not_awaited()
+
     async def run_case(self, req=REQ, draft=DRAFT, review=OK):
         return await generate(
             req,

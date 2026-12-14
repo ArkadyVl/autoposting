@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .contracts import POSITION_GENRES
 from .core import TYPES
 
 MIX = {
@@ -39,18 +40,28 @@ def parse_mix(text):
     return {genre: weight for genre, weight in weights.items() if weight}
 
 
+def active_mix(channel):
+    """Keep configured weights intact when a channel has no editorial position."""
+    weights = channel.mix_weights or MIX
+    if channel.position.strip():
+        return weights
+    return {g: w for g, w in weights.items() if g not in POSITION_GENRES}
+
+
 def choose_genre(mode, published, targets=None):
     if mode != "микс":
         return mode
-    weights = targets or MIX
+    weights = MIX if targets is None else targets
     counts = Counter(published)
     total = counts.total()
-    # Multiply the percentage-point deficit by total to avoid rounding.
+    # Unavailable genres drop out proportionally, without rounding target shares.
+    scale = sum(weights.values())
     # On a tie (including the first post), prefer higher weight, then genre order.
     return max(
         (genre for genre in TYPES if weights.get(genre, 0) > 0),
+        default=None,
         key=lambda genre: (
-            weights[genre] * total - 100 * counts[genre],
+            weights[genre] * total - scale * counts[genre],
             weights[genre],
         ),
     )

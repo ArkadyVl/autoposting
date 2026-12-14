@@ -11,10 +11,10 @@ from aiogram.types import BufferedInputFile
 from bs4 import BeautifulSoup
 from pydantic import SecretStr
 
-from .contracts import Request, Result
+from .contracts import POSITION_REQUIRED, Request, Result
 from .core import generate
 from .db import Notice
-from .editorial import COLUMNS, Editor
+from .editorial import Editor
 from .feeds import search
 from .llm import PROMPTS, Gateway
 from .presets import author_style
@@ -102,13 +102,10 @@ class Newsroom:
         self.client = client
 
     async def write(self, c, history, preferences=None):
-        try:
-            model = gateway(self.client, c)
-        except RuntimeError as err:
-            raise Notice(str(err)) from None
         req = Request(
             topic=c.topic,
             post_type=c.post_type,
+            position=c.position,
             audience=c.audience,
             language=c.language,
             style=author_style(c.author_preset, c.style),
@@ -117,6 +114,19 @@ class Newsroom:
             history=[j.text for j in history[:10]],
             used_urls=[u for j in history for u in j.urls],
         )
+        if req.needs_position:
+            return (
+                Result(
+                    status="no_content", reason=POSITION_REQUIRED, genre=req.post_type
+                ),
+                [],
+                0,
+                "",
+            )
+        try:
+            model = gateway(self.client, c)
+        except RuntimeError as err:
+            raise Notice(str(err)) from None
         photos = {}
         diagnostics = {}
         sources = None
@@ -134,40 +144,22 @@ class Newsroom:
 
         editor = Editor(model, c, history, preferences)
 
-        async def run(request):
-            if request.post_type not in COLUMNS:
-                return await generate(request, self.client, editor, finder=finder)
-            try:
-                async with asyncio.timeout(120):
-                    return await editor.column(request)
-            except RuntimeError as err:
-                return Result(status="error", reason=str(err))
-            except (TimeoutError, httpx.HTTPError):
-                return Result(
-                    status="error", reason="Колонка — ошибка подключения к модели"
-                )
-            except (ValueError, TypeError, KeyError):
-                return Result(status="error", reason="Колонка — неверный формат ответа")
+        async def run():
+            return await generate(req, self.client, editor, finder=finder)
 
-        result = await run(req)
-        fallback_reason = ""
-        if result.status == "no_content" and req.post_type not in COLUMNS:
-            if diagnostics:
-                result.reason += (
-                    f". Лент с данными {diagnostics['feeds']}/{diagnostics['total']}, "
-                    f"свежих материалов {diagnostics['fresh']}, подходящих новых {diagnostics['matched']}, "
-                    f"уже использовано {diagnostics['used']}."
-                )
-            if c.fallback in COLUMNS:
-                fallback_reason = result.reason
-                req = req.model_copy(update={"post_type": c.fallback})
-                result = await run(req)
+        result = await run()
+        if result.status == "no_content" and diagnostics:
+            result.reason += (
+                f". Лент с данными {diagnostics['feeds']}/{diagnostics['total']}, "
+                f"свежих материалов {diagnostics['fresh']}, подходящих новых {diagnostics['matched']}, "
+                f"уже использовано {diagnostics['used']}."
+            )
         if result.status == "needs_review" and editor.revision is None:
             editor.revise(
                 result.reason,
                 shorten=result if len(result.text) > req.max_chars else None,
             )
-            revised = await run(req)
+            revised = await run()
             if revised.text or not result.text:
                 result = revised
             elif revised.status == "error":
@@ -180,8 +172,6 @@ class Newsroom:
 
         if editor.revision is not None and result.status in ("error", "needs_review"):
             result.reason = f"{result.reason} Автоправка не помогла."
-        if fallback_reason:
-            result.reason = f"Резервная колонка. {result.reason} {fallback_reason}"
         urls = list(
             dict.fromkeys(
                 str(result.sources[e.source - 1].url) for e in result.evidence

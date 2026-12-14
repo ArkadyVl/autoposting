@@ -1,19 +1,14 @@
-"""One bounded memory read per issue and a separate, explicitly opinion-only format."""
-
-import re
-from difflib import SequenceMatcher
+"""Telegram context, bounded memory and one correction for a sourced draft."""
 
 from pydantic import Field, ValidationError
 
-from .contracts import Contract, Draft, Result, Review
-from .core import ReplyError, genre_guide, link_issue, oversized, validation_field
+from .contracts import POSITION_GENRES, Contract, Draft, Review
+from .core import ReplyError, validation_field
 from .llm import PROMPTS
 from .memory import Memory
 from .passages import numbered_sources, resolve
 from .presets import BLOG_MIN_CHARS, LIVE_BLOG, blog_rhythm
 from .style import clean_copy, style_issue
-
-COLUMNS = {"мнение", "контраргумент"}
 
 
 class Body(Contract):
@@ -28,15 +23,6 @@ class BlogDraft(Draft):
     """Same sourced draft contract, with a shorter Telegram body."""
 
     text: str = Field(min_length=BLOG_MIN_CHARS)
-
-
-WRITING = {"write", "column"}
-STAGE_NAMES = {
-    "column": "Автор колонки",
-    "column_check": "Редактор колонки",
-    "write": "Автор",
-    "check": "Редактор",
-}
 
 
 def format_issue(error):
@@ -72,7 +58,7 @@ class Editor:
             "profanity": c.profanity,
             "avoid": (PROMPTS / "avoid.txt").read_text(encoding="utf8").splitlines(),
             "preferences": preferences or {},
-            "style_example": c.sample,
+            "style_example": c.sample or self.memory.edited_sample(c.post_type),
         }
 
     def revise(self, issue, *, shorten=None):
@@ -80,12 +66,15 @@ class Editor:
         self.revision = {"previous": self.previous[:4000], "issues": issue[:500]}
 
     async def __call__(self, stage, data):
-        writing = stage in WRITING
+        writing = stage == "write"
         request = data["request"]
         target = data.get("target_chars", request["max_chars"])
         rhythm = blog_rhythm(
             request["post_type"], target, preset=self.context["author_preset"]
         )
+        sample = self.context["style_example"]
+        if sample or request["post_type"] in POSITION_GENRES:
+            rhythm.pop("examples", None)
         if writing and self.to_shorten is not None:
             return await self._shorten(
                 request, data["genre"], rhythm.get("usually_under", target)
@@ -106,15 +95,16 @@ class Editor:
             if rhythm:
                 payload["rhythm"] = rhythm
             payload["revision"] = self.revision
-            if stage == "write":
-                payload["sources"] = numbered_sources(data["sources"])
+            payload["sources"] = numbered_sources(data["sources"])
         else:
             payload["criteria"] = self.criteria
             issue = style_issue(
                 data["draft"]["text"],
                 self.context["avoid"],
                 self.memory.posts.values(),
-                examples=rhythm.get("examples", ()),
+                examples=(sample,)
+                if len(sample) >= BLOG_MIN_CHARS
+                else rhythm.get("examples", ()),
             )
             if issue:
                 return Review(approved=False, reason=issue)
@@ -142,6 +132,8 @@ class Editor:
                 "language": request["language"],
                 "post_type": request["post_type"],
                 "genre": brief,
+                "position": request["position"],
+                "author_notes": self.context["author_notes"],
                 "author_preset": self.context["author_preset"],
                 "min_chars": self.minimum,
                 "target_chars": min(target, request["max_chars"] * 2 // 3),
@@ -153,17 +145,15 @@ class Editor:
         try:
             body = self.body.model_validate(answer)
             text = clean_copy(body.text, minimum=self.minimum)
-            if candidate.evidence:
-                return self.draft(text=text, evidence=candidate.evidence)
-            return self.body(text=text)
+            return self.draft(text=text, evidence=candidate.evidence)
         except ValidationError as err:
             raise ReplyError(
                 "Сокращение — " + format_issue(err.errors(include_input=False)[0])
             ) from None
 
     async def _reply(self, stage, payload):
-        name = STAGE_NAMES[stage]
-        writing = stage in WRITING
+        writing = stage == "write"
+        name = "Автор" if writing else "Редактор"
         answer = await self.model(stage, payload)
         if writing and isinstance(answer, dict) and set(answer) == {"read_post"}:
             try:
@@ -179,44 +169,9 @@ class Editor:
             self.previous = clean_copy(answer["text"], minimum=self.minimum)
             answer = {**answer, "text": self.previous}
         try:
-            if stage == "write":
+            if writing:
                 return self.draft.from_reply(resolve(answer, payload["sources"]))
-            return (self.body if writing else Review).model_validate(answer)
+            return Review.model_validate(answer)
         except ValidationError as err:
             issue = format_issue(err.errors(include_input=False)[0])
             raise ReplyError(f"{name} — {issue}. Верни JSON строго по схеме.") from None
-
-    async def column(self, req):
-        request = req.model_dump(exclude={"used_urls", "history"})
-        draft = await self("column", {"request": request, **genre_guide(req)})
-        if draft == {"skip": True}:
-            return Result(status="no_content", reason="Нет новой мысли для колонки")
-        text = draft.text
-        if issue := link_issue(text):
-            return Result(status="needs_review", reason=issue)
-        if re.search(r"\d", text):
-            return Result(
-                status="needs_review",
-                reason="В колонке есть цифры. Убери неподтверждённые данные.",
-                text=text if len(text) <= req.max_chars else "",
-            )
-        if any(
-            SequenceMatcher(None, text.casefold(), j.text.casefold()).ratio() > 0.85
-            for j in self.memory.posts.values()
-        ):
-            return Result(status="no_content", reason="Повтор колонки")
-        if len(text) > req.max_chars:
-            return oversized(text, req.max_chars)
-        review = await self(
-            "column_check",
-            {
-                "request": request,
-                **genre_guide(req, review=True),
-                "draft": draft.model_dump(),
-            },
-        )
-        return Result(
-            status="ok" if review.approved else "needs_review",
-            text=text,
-            reason=review.reason,
-        )

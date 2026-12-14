@@ -48,8 +48,10 @@ def expressions(phrases):
 def style_issue(text, phrases, history, *, examples=()):
     if examples:
         body = " " + " ".join(words(text)) + " "
-        if any(" " + " ".join(words(example)) + " " in body for example in examples):
-            return "В пост попал образец из сета. Напиши свою реплику по теме канала."
+        for example in examples:
+            phrase = " ".join(words(example))
+            if phrase and f" {phrase} " in body:
+                return "В пост попал образец стиля. Сформулируй мысль своими словами."
     # Quoted speech can legitimately contain a cliché. Do not edit it.
     tokens = words(re.sub(r'«[^«»]*»|"[^"\n]*"', " ", text))
     normalized = " " + " ".join(tokens) + " "

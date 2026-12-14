@@ -6,6 +6,7 @@ from unittest.mock import patch
 from autopost.db import Job, Notice, Store
 from autopost.schedule import (
     MIX,
+    active_mix,
     choose_genre,
     next_slot,
     parse_mix,
@@ -144,6 +145,9 @@ class Windows(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.db.enqueue(1, self.cid)).genre, "новость")
 
     async def test_one_run_and_cutoff(self):
+        await self.db.configure(
+            1, self.cid, "position", "Комиссии важнее рекламной ставки."
+        )
         start = timestamp("2026-12-14T06:00")
         await self.db.configure(1, self.cid, "auto", True)
         with patch("autopost.db.now", return_value=start):
@@ -165,6 +169,60 @@ class Windows(unittest.IsolatedAsyncioTestCase):
             await self.db.transition(j, "sending", auto=True)
         await self.db.configure(1, self.cid, "interval", 0)
         self.assertIsNone((await self.db.channel(1, self.cid)).due)
+
+    async def test_mix_renormalizes_until_author_supplies_a_position(self):
+        await self.db.configure(1, self.cid, "post_type", "микс")
+        c = await self.db.channel(1, self.cid)
+        weights = active_mix(c)
+        self.assertEqual(weights, {"новость": 20, "разбор": 10, "юмор": 5, "сатира": 5})
+        counts = Counter()
+        for _ in range(8):
+            counts[choose_genre("микс", counts, weights)] += 1
+        self.assertEqual(counts, {"новость": 4, "разбор": 2, "юмор": 1, "сатира": 1})
+        stats = await report(self.db, 1, self.cid)
+        self.assertIn("Новость · 0 · 0.0% · 50%", stats)
+        self.assertIn("Сатира · 0 · 0.0% · 12.5%", stats)
+        self.assertIn("«новость»", stats)
+        j = await self.db.enqueue(1, self.cid)
+        self.assertEqual(j.genre, "новость")
+        await self.db.transition(j, "posted", text="Новость")
+        await self.db.configure(1, self.cid, "position", "Для меня важна переплата.")
+        self.assertEqual(active_mix(await self.db.channel(1, self.cid)), MIX)
+        self.assertIn("«мнение»", await report(self.db, 1, self.cid))
+        self.assertEqual((await self.db.enqueue(1, self.cid)).genre, "мнение")
+
+    async def test_empty_author_only_mix_does_not_block_the_next_window(self):
+        await self.db.configure(
+            1, self.cid, "mix_weights", "мнение 70, контраргумент 30"
+        )
+        await self.db.configure(1, self.cid, "post_type", "микс")
+        self.assertFalse(active_mix(await self.db.channel(1, self.cid)))
+        self.assertNotIn("выбрал бы", await report(self.db, 1, self.cid))
+        with self.assertRaisesRegex(Notice, "Позиция"):
+            await self.db.enqueue(1, self.cid)
+        with patch("autopost.db.now", return_value=timestamp("2026-12-14T06:00")):
+            await self.db.configure(
+                1,
+                self.cid,
+                "windows",
+                "08:00-10:00 микс\n12:00-13:00 мнение\n14:00-16:00 новость",
+            )
+        for genre in ("", "мнение"):
+            before = await self.db.channel(1, self.cid)
+            with patch("autopost.db.now", return_value=before.due):
+                self.assertIsNone(await self.db.claim([1]))
+                self.assertIsNone(await self.db.claim([1]))
+            skipped = (await self.db.history(self.cid))[0]
+            self.assertEqual(
+                (skipped.status, skipped.active, skipped.genre, skipped.tokens),
+                ("skipped", None, genre, 0),
+            )
+            self.assertIn("Позиция", skipped.reason)
+        c = await self.db.channel(1, self.cid)
+        with patch("autopost.db.now", return_value=c.due):
+            job, _ = await self.db.claim([1])
+        self.assertEqual(job.genre, "новость")
+        self.assertEqual(len(await self.db.history(self.cid)), 3)
 
     async def test_votes(self):
         j = await self.db.enqueue(1, self.cid)

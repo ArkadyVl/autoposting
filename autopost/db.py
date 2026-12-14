@@ -20,13 +20,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-from .contracts import Request
+from .contracts import POSITION_GENRES, POSITION_REQUIRED, Request
 from .core import TYPES
 from .memory import RATINGS, preferences, summarize
 from .presets import PRESETS, STANDARD
 from .schedule import (
     GENRES,
     ZoneError,
+    active_mix,
     choose_genre,
     next_slot,
     parse_mix,
@@ -70,10 +71,10 @@ class Channel(Base):
     due: Mapped[int | None] = mapped_column(BigInteger, index=True)
     revision: Mapped[int] = mapped_column(default=1)
     voice: Mapped[str] = mapped_column(server_default="")
+    position: Mapped[str] = mapped_column(Text, server_default="")
     author_preset: Mapped[str] = mapped_column(server_default=STANDARD)
     notes: Mapped[str] = mapped_column(server_default="")
     profanity: Mapped[str] = mapped_column(server_default="по стилю")
-    fallback: Mapped[str] = mapped_column(server_default="пропустить")
     zone: Mapped[str] = mapped_column(server_default="UTC")
     days: Mapped[str] = mapped_column(server_default="ежедневно")
     windows: Mapped[str] = mapped_column(server_default="")
@@ -137,7 +138,7 @@ def upgrade(conn):
                 "voice",
                 "notes",
                 "profanity",
-                "fallback",
+                "position",
                 "zone",
                 "days",
                 "windows",
@@ -174,10 +175,12 @@ class Notice(Exception):
     """Short text suitable for the user."""
 
 
+CLEARABLE_FIELDS = frozenset({"sample", "voice", "notes", "position"})
 TEXT_FIELDS = {
     "topic": 200,
     "mix_weights": 400,
     "voice": 500,
+    "position": 1000,
     "notes": 1000,
     "zone": 64,
     "windows": 600,
@@ -191,7 +194,6 @@ OPTIONS = {
     "post_type": GENRES,
     "author_preset": tuple(PRESETS),
     "profanity": ("по стилю", "без мата", "иногда", "крепко"),
-    "fallback": ("пропустить", "мнение", "контраргумент"),
     "days": ("ежедневно", "будни", "выходные"),
     "hours": (12, 24, 36, 48, 72, 168),
     "max_chars": (500, 900, 1200, 1800, 3000),
@@ -283,7 +285,7 @@ class Store:
         if field in TEXT_FIELDS:
             value = value.strip()
             if len(value) > TEXT_FIELDS[field] or (
-                field not in ("sample", "voice", "notes")
+                field not in CLEARABLE_FIELDS
                 and len(value) < (2 if field == "topic" else 1)
             ):
                 raise Notice("Проверь длину поля.")
@@ -486,13 +488,20 @@ class Store:
                         .where(Job.channel == cid, Job.status == "posted")
                         .group_by(Job.genre)
                     )
-                    mode = choose_genre(mode, dict(rows.all()), c.mix_weights)
+                    mode = choose_genre(mode, dict(rows.all()), active_mix(c))
+                blocked = mode is None or (
+                    mode in POSITION_GENRES and not c.position.strip()
+                )
+                if blocked and slot is None:
+                    raise Notice(POSITION_REQUIRED)
                 j = Job(
                     channel=cid,
-                    active=cid,
+                    active=None if blocked else cid,
+                    status="skipped" if blocked else "queued",
+                    reason=POSITION_REQUIRED if blocked else "",
                     slot=slot,
                     revision=c.revision,
-                    genre=mode,
+                    genre=mode or "",
                     author_preset=c.author_preset,
                     until=until,
                 )

@@ -18,7 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from . import menu
 from .core import TYPES
-from .db import OPTIONS, TEXT_FIELDS, Notice
+from .db import CLEARABLE_FIELDS, OPTIONS, TEXT_FIELDS, Notice
 from .memory import RATINGS
 from .newsroom import gateway
 from .post import preview
@@ -65,19 +65,25 @@ async def prompt(state, action, cid=0, **data):
             f"{menu.LABELS[action]} • до {TEXT_FIELDS[action]} знаков\n\n"
             + data["current"]
         )
-        if action == "sample":
-            text += "\nОтправь «-», чтобы очистить пример."
     tips = {
         "topic": "Ключевые слова для поиска. Например, экономика, налоги, ставки и банки.",
         "mix_weights": "Пришли целые проценты одним сообщением, в сумме 100%. Например\nюмор 40\nновость 35\nмнение 25\n\nПропущенные жанры получат 0%. Для сброса отправь «-». Чтобы применить пропорции, выбери тип «Микс» в канале или окне расписания.",
         "zone": "Пришли название из базы IANA, например Europe/Moscow или Asia/Yekaterinburg.",
         "windows": "Замени расписание одним сообщением. От 1 до 12 окон, минимум 10 минут. Жанр можно пропустить. Пример\n08:00-10:00 новость\n13:00-15:00 мнение\n19:00-21:00 микс",
         "voice": "Опиши характер и манеру речи автора. Пример — спокойный скептик, ценит конкретику и самоиронию.",
+        "sample": "Пришли свой пост, который тебе нравится по звучанию. Модель получит его как пример стиля. Свои взгляды задай отдельно в «💬 Позиция».",
+        "position": (
+            "Что ты думаешь по теме канала? Запиши своими словами, с чем согласен, с чем споришь и почему.\n\n"
+            "Например, «Для меня вклад хорош, если деньги можно забрать, не потеряв проценты. "
+            "Рекламная ставка без условий меня не убеждает».\n\n"
+            "Бот передаст текст модели и сможет использовать его в постах. "
+            "Без позиции приостановятся только «Мнение» и «Контраргумент»."
+        ),
         "notes": "Только реальные эпизоды, которые можно отправить модели и опубликовать. Не добавляй чужие личные данные.",
     }
     if action in tips:
         text += "\n\n" + tips[action]
-    if action in ("voice", "notes"):
+    if action in CLEARABLE_FIELDS:
         text += "\nОтправь «-», чтобы очистить."
     return text + "\n\nДля отмены нажми кнопку ниже.", menu.keyboard(
         menu.back(cid) if cid else [("🔙 Отмена", "home")]
@@ -133,7 +139,7 @@ async def route(desk, state, uid, data):
     if action == "stats":
         cid = int(parts[0]) if parts else None
         return await report(store, uid, cid), menu.keyboard(
-            menu.fields(cid, "mix_weights") if cid else [],
+            menu.fields(cid, "mix_weights", "position") if cid else [],
             menu.back(cid) if cid else [("🔙 Мои каналы", "home")],
         )
     if action in JOB_ACTIONS:
@@ -304,7 +310,7 @@ async def receive(desk, state, m):
             uid,
             cid,
             action,
-            "" if action in ("sample", "voice", "notes") and text == "-" else text,
+            "" if action in CLEARABLE_FIELDS and text == "-" else text,
         )
     await state.clear()
     if action == "mix_weights":

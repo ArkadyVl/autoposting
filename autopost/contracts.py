@@ -16,6 +16,9 @@ Kind = Literal[
     "контраргумент",
 ]
 
+POSITION_GENRES = frozenset({"мнение", "контраргумент"})
+POSITION_REQUIRED = "Для авторского жанра задай свою позицию в «🎭 Автор → 💬 Позиция»."
+
 
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -25,12 +28,17 @@ class Request(Contract):
     topic: str = Field(min_length=2, max_length=200)
     post_type: Kind = "новость"
     audience: str = "любознательные читатели"
-    style: str = "живой авторский текст с точными бытовыми деталями"
+    style: str = "прямо и по делу"
+    position: str = Field(default="", max_length=1000)
     language: str = "русский"
     hours: int = Field(default=36, ge=1, le=168)
     max_chars: int = Field(default=1200, ge=200, le=4000)
     history: list[str] = Field(default_factory=list, max_length=10)
     used_urls: list[str] = Field(default_factory=list)
+
+    @property
+    def needs_position(self):
+        return self.post_type in POSITION_GENRES and not self.position
 
 
 class Source(Contract):

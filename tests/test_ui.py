@@ -222,6 +222,31 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.feed("-")
         self.assertEqual((await self.store.channel(100, self.cid)).mix_weights, {})
 
+    async def test_position_is_separate_from_voice_and_can_be_cleared(self):
+        other = await self.store.connect(100, -1002222222222, "Другой канал")
+        await self.store.configure(100, self.cid, "topic", "Банки")
+        await self.store.configure(100, self.cid, "voice", "Скептик")
+        await self.store.configure(100, self.cid, "post_type", "мнение")
+        await self.feed("/start")
+        view = await self.feed(callback=f"channel:{self.cid}")
+        button = view.reply_markup.inline_keyboard[0][0]
+        self.assertIn("Задать позицию", button.text)
+        prompt = await self.feed(callback=button.callback_data)
+        self.assertIn("Что ты думаешь", prompt.text)
+        stance = "Я сравниваю кредиты по переплате."
+        ready = await self.feed(stance)
+        self.assertIn("Создать черновик", ready.reply_markup.inline_keyboard[0][0].text)
+        self.assertEqual((await self.store.channel(100, other.id)).position, "")
+        author = await self.feed(callback=f"author:{self.cid}")
+        self.assertIn(stance, author.text)
+        await self.feed(callback=f"field:{self.cid}:position")
+        await self.feed("-")
+        channel = await self.store.channel(100, self.cid)
+        self.assertEqual(
+            (channel.position, channel.voice, channel.post_type),
+            ("", "Скептик", "мнение"),
+        )
+
     async def test_author_preset_is_reversible_and_channel_scoped(self):
         other = await self.store.connect(100, -1002222222222, "Другой канал")
         settings = {

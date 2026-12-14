@@ -18,6 +18,9 @@ async def main():
     p = argparse.ArgumentParser()
     p.add_argument("topic")
     p.add_argument("--type", dest="post_type", choices=TYPES, default="новость")
+    p.add_argument(
+        "--position", default="", help="Позиция автора для мнения и контраргумента"
+    )
     p.add_argument("--hours", type=int, default=36)
     p.add_argument("--sources", action="store_true")
     for key in ("style", "language", "audience"):
@@ -26,6 +29,8 @@ async def main():
     only = args.pop("sources")
     try:
         req = Request(**args)
+        if not only and req.needs_position:
+            p.error("Для этого жанра укажи свою позицию через --position.")
         async with httpx.AsyncClient(
             proxy=os.getenv("PROXY_URL") or None, timeout=50
         ) as client:

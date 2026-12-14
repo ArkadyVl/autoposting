@@ -17,8 +17,16 @@ RATINGS = (
 )
 
 
+def _sentences(text):
+    return [s.strip() for s in re.split(r"(?<=[.!?…])\s+|\n+", text) if s.strip()]
+
+
+def _vocabulary(text):
+    return set(re.findall(r"[^\W\d_]+", text.casefold().replace("ё", "е")))
+
+
 def summarize(text):
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?…])\s+|\n+", text) if s.strip()]
+    sentences = _sentences(text)
     if not sentences:
         return ""
     if len(" ".join(sentences)) <= 185:
@@ -51,6 +59,22 @@ class Memory:
             for j in self.posts.values()
         ]
         self.opened = None
+
+    def edited_sample(self, genre):
+        """Find a sentence the owner rewrote, even if it missed the summary."""
+        for post in self.posts.values():
+            if (
+                post.genre != genre
+                or not post.original
+                or post.rating not in ("", "понравилось")
+            ):
+                continue
+            original = _vocabulary(post.original)
+            for sentence in _sentences(post.text):
+                # Ignore fixes to punctuation, numbers and individual typos.
+                if len(sentence) <= 185 and len(_vocabulary(sentence) - original) >= 3:
+                    return sentence
+        return ""
 
     def read(self, requested):
         # A model can only expand a reference from this channel's published index.

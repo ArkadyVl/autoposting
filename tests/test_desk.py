@@ -96,20 +96,43 @@ class DeskTest(unittest.IsolatedAsyncioTestCase):
         last = (await self.store.history(self.cid, posted=True))[0]
         self.assertEqual((last.message_id, last.text), (15, "Новая версия"))
 
-    async def test_fallback_is_counted_by_the_genre_that_was_published(self):
+    async def test_mix_can_publish_a_sourced_opinion(self):
+        position = "Хочу видеть данные обсерватории в открытом доступе."
         await self.set_field("post_type", "микс")
-        await self.set_field("mix_weights", "новость 60, мнение 40")
-        await self.set_field("fallback", "мнение")
-        self.news.write.return_value = (
-            Result(status="ok", text="Колонка", genre="мнение"),
-            [],
-            100,
-            "",
+        await self.set_field("mix_weights", "новость 40, мнение 60")
+        await self.set_field("position", position)
+        source = Source(
+            title="Космос",
+            summary="Обсерватория выложила в открытый доступ архив снимков.",
+            url="https://example.org/archive",
+            published=datetime.now(UTC),
         )
-        j = await self.manual()
-        self.assertEqual(self.news.write.await_args.args[0].post_type, "новость")
-        self.assertEqual(j.genre, "мнение")
+        model = AsyncMock(
+            side_effect=[
+                {
+                    "text": "Обсерватория открыла архив снимков. Вот бы так со всеми данными!",
+                    "evidence": [{"source": 1, "passage": 1}],
+                },
+                {"approved": True, "reason": "Архив открыт, оценка отражает позицию."},
+            ]
+        )
+        model.tokens = 120
+        self.app.news = Newsroom(None)
+        with (
+            patch("autopost.newsroom.gateway", return_value=model),
+            patch("autopost.newsroom.search", return_value=[source]),
+        ):
+            j = await self.manual()
+        self.assertEqual((j.genre, j.status, j.tokens), ("мнение", "draft", 120))
+        writer, reviewer = model.await_args_list
+        for call in (writer, reviewer):
+            self.assertEqual(call.args[1]["request"]["position"], position)
+        self.assertEqual(
+            reviewer.args[1]["draft"]["evidence"][0]["quote"], source.summary
+        )
         await self.app.publish(1, j.id, j.version)
+        sent = self.bot.send_message.await_args.kwargs
+        self.assertEqual(sent["entities"][-1].url, str(source.url))
         self.assertEqual((await self.store.enqueue(1, self.cid)).genre, "новость")
 
     async def test_scheduled(self):
